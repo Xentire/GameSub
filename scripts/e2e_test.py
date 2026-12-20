@@ -463,6 +463,10 @@ def run_pipeline(app: QApplication, win: FakeGameWindow, cfg: AppConfig, seconds
     tick.setInterval(100)
 
     def sync_overlay() -> None:
+        if not windows.is_foreground(cfg.window_hwnd):
+            # 测试环境里其他窗口（浏览器/终端）可能抢焦点，这里主动切回合成游戏窗口；
+            # 流水线只在目标窗口处于前台时处理画面，所以必须在没有 payload 时也恢复前台
+            force_foreground(cfg.window_hwnd)
         payload = last_payload[0]
         if not payload:
             return

@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 
 from . import version, windows
 from .config import AppConfig
-from .overlay import SubtitleOverlay
+from .overlay import SubtitleOverlayManager
 from .pipeline import PipelineWorker
 from .theme import STYLESHEET
 from .translator import LANGUAGE_CHOICES, TranslationCache, TranslationService
@@ -101,7 +101,7 @@ class MainWindow(QMainWindow):
         title = QLabel("GameSub 游戏实时字幕")
         title.setObjectName("titleLabel")
         root.addWidget(title)
-        subtitle = QLabel("本地 OCR + 本地小模型翻译，覆盖在游戏画面底部 · F8 开关")
+        subtitle = QLabel("本地 OCR + 本地小模型翻译，扫描整个画面文本并在旁边显示中文 · F8 开关")
         subtitle.setObjectName("subtitleLabel")
         root.addWidget(subtitle)
 
@@ -174,7 +174,13 @@ class MainWindow(QMainWindow):
         lang_layout.addWidget(self.target_combo, 1)
         perf_form.addRow("语言", lang_row)
 
-        self.band_slider, self.band_label = self._slider_row(perf_form, "字幕区域", 8, 60, 32, "%")
+        self.scan_combo = QComboBox()
+        self.scan_combo.addItem("全屏：扫描画面所有文本（推荐）", "full")
+        self.scan_combo.addItem("仅底部字幕区（省 CPU，可选）", "bottom")
+        perf_form.addRow("扫描范围", self.scan_combo)
+        self.band_slider, self.band_label = self._slider_row(perf_form, "底部占比", 8, 60, 32, "%")
+        self._band_row = self.band_slider.parentWidget()
+        self._band_form_label = perf_form.labelForField(self._band_row)
         self.interval_slider, self.interval_label = self._slider_row(perf_form, "扫描间隔", 120, 1000, 280, " ms", step=20)
 
         self.gpu_combo = QComboBox()
@@ -269,6 +275,7 @@ class MainWindow(QMainWindow):
         self.models_btn.clicked.connect(self._refresh_models)
         self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
         self.mode_combo.currentIndexChanged.connect(self._on_style_changed)
+        self.scan_combo.currentIndexChanged.connect(self._on_style_changed)
         self.test_finished.connect(self._on_test_finished)
         self.models_fetched.connect(self._on_models_fetched)
         self.windows_refreshed.connect(self._on_windows_refreshed)
@@ -294,6 +301,7 @@ class MainWindow(QMainWindow):
         cfg = self.config
         self._set_combo_data(self.engine_combo, cfg.engine)
         self._set_combo_data(self.mode_combo, cfg.subtitle_mode)
+        self._set_combo_data(self.scan_combo, cfg.scan_mode)
         self._set_combo_data(self.source_combo, cfg.source_language)
         self._set_combo_data(self.target_combo, cfg.target_language)
         self._set_combo_data(self.gpu_combo, cfg.num_gpu if cfg.num_gpu in (-1, 0) else -1)
@@ -309,6 +317,7 @@ class MainWindow(QMainWindow):
         self.model_combo.addItem(cfg.model)
         self.model_combo.setCurrentText(cfg.model)
         self._sync_engine_fields()
+        self._sync_scan_fields()
         self.overlay.apply_style(
             mode=cfg.subtitle_mode,
             font_size=cfg.font_size,
@@ -324,6 +333,14 @@ class MainWindow(QMainWindow):
         index = combo.findData(value)
         if index >= 0:
             combo.setCurrentIndex(index)
+
+    def _sync_scan_fields(self) -> None:
+        """全屏模式隐藏“底部占比”，避免误以为只扫描底部。"""
+        full = str(self.scan_combo.currentData() or "full") == "full"
+        if getattr(self, "_band_row", None) is not None:
+            self._band_row.setVisible(not full)
+        if getattr(self, "_band_form_label", None) is not None:
+            self._band_form_label.setVisible(not full)
 
     def _sync_engine_fields(self) -> None:
         engine = self.engine_combo.currentData()
@@ -348,6 +365,7 @@ class MainWindow(QMainWindow):
         cfg.window_title = self.window_combo.currentText().strip() if cfg.window_hwnd else ""
         cfg.engine = str(self.engine_combo.currentData() or "ollama")
         cfg.subtitle_mode = str(self.mode_combo.currentData() or "bilingual")
+        cfg.scan_mode = str(self.scan_combo.currentData() or "full")
         url = self.url_edit.text().strip()
         if cfg.engine == "openai":
             cfg.openai_base_url = url or cfg.openai_base_url
@@ -377,7 +395,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_loading", False):
             return
         cfg = self._collect_config()
-        self.band_slider.setEnabled(cfg.scan_mode == "bottom")
+        self._sync_scan_fields()
         self.overlay.apply_style(
             mode=cfg.subtitle_mode,
             font_size=cfg.font_size,
@@ -481,6 +499,7 @@ class MainWindow(QMainWindow):
             self.models_btn,
             self.source_combo,
             self.target_combo,
+            self.scan_combo,
             self.gpu_combo,
             self.ctx_combo,
             self.test_btn,
@@ -539,7 +558,7 @@ class MainWindow(QMainWindow):
     def _cleanup_worker_state(self) -> None:
         self.worker = None
         self._running = False
-        self.overlay.clear_subtitle()
+        self.overlay.clear()
         self.overlay.set_target_rect(None)
         self.start_btn.setText("开始字幕 (F8)")
         self.start_btn.setProperty("running", False)
@@ -560,28 +579,31 @@ class MainWindow(QMainWindow):
     def _on_status_changed(self, text: str) -> None:
         self._set_status(text)
 
-    def _on_subtitle_ready(
-        self,
-        original: str,
-        translated: str,
-        ocr_ms: float,
-        trans_ms: float,
-        cached: bool,
-        layout: dict | None = None,
-    ) -> None:
-        self._last_translation = translated
-        self._last_layout = layout if isinstance(layout, dict) else None
-        self.preview_label.setText(f"原文：{original}\n译文：{translated}")
-        self._set_status("运行中")
+    def _on_subtitle_ready(self, payload) -> None:
+        if not isinstance(payload, dict):
+            return
+        items = payload.get("items") or []
+        if not items:
+            return
+        self._last_payload = payload
+        self._last_translation = "\n".join(str(item.get("translated") or "") for item in items)
+        preview_lines = [
+            f"{item.get('original', '')} → {item.get('translated', '')}" for item in items[:3]
+        ]
+        if len(items) > 3:
+            preview_lines.append(f"…另有 {len(items) - 3} 条")
+        self.preview_label.setText("\n".join(preview_lines))
+        self._set_status(f"运行中 · {len(items)} 条文本")
         self._update_detail(
-            f"OCR {ocr_ms:.0f} ms · 翻译 {trans_ms:.0f} ms{'（缓存命中）' if cached else ''}"
+            f"OCR {float(payload.get('ocr_ms') or 0):.0f} ms · 翻译 {float(payload.get('trans_ms') or 0):.0f} ms"
+            f"{'（缓存命中）' if payload.get('cached') else ''}"
             f" · 模型 {self._active_config.model if self._active_config else ''}"
         )
 
     def _on_subtitle_cleared(self) -> None:
         self._last_translation = ""
-        self._last_layout = None
-        self.overlay.clear_subtitle()
+        self._last_payload = None
+        self.overlay.clear()
 
     def _on_error(self, message: str) -> None:
         _logger.warning("流水线错误：%s", message)

@@ -202,9 +202,47 @@ def _collect_lines(
 
 
 # 相邻两行间距小于该比例（相对行高）才视为同一段多行字幕；
-# 菜单项之间的行距通常更大（约 0.4~0.55 倍行高），会被拆成独立文本块。
+# 菜单项/独立 HUD 行通过“短行列表”识别后各自成块。
 _MERGE_GAP_RATIO = 0.35
-_MAX_BLOCKS = 12
+_MAX_BLOCKS = 24
+_MENU_END_PUNCT = ".!?。！？…,，;；:："
+_MENU_MAX_CHARS = 28
+_MENU_MAX_WORDS = 3
+
+
+def _looks_like_menu_item(text: str) -> bool:
+    """短、无句末标点的单行文本，可能是菜单项、按钮或独立 HUD 行。"""
+    t = text.strip()
+    if not t or len(t) > _MENU_MAX_CHARS:
+        return False
+    if t[-1] in _MENU_END_PUNCT:
+        return False
+    if cjk_ratio(t) >= 0.3:
+        return sum(1 for ch in t if not ch.isspace()) <= 8
+    return len(t.split()) <= _MENU_MAX_WORDS
+
+
+def _is_menu_row_list(rows: list[tuple[str, tuple[float, float, float, float], float]], index: int) -> bool:
+    """某行是否属于“多个短行垂直排列”的菜单/列表（上下邻行也是短行且间距小）。"""
+    text, box, _ = rows[index]
+    if not _looks_like_menu_item(text):
+        return False
+    x1, y1, x2, y2 = box
+    height = max(1.0, y2 - y1)
+    for other in (index - 1, index + 1):
+        if other < 0 or other >= len(rows):
+            continue
+        o_text, o_box, _ = rows[other]
+        if not _looks_like_menu_item(o_text):
+            continue
+        o_x1, o_y1, o_x2, o_y2 = o_box
+        o_height = max(1.0, o_y2 - o_y1)
+        gap = max(o_y1 - y2, y1 - o_y2)
+        overlap_x = min(x2, o_x2) - max(x1, o_x1)
+        min_width = max(1.0, min(x2 - x1, o_x2 - o_x1))
+        if gap <= 1.2 * max(height, o_height) and overlap_x >= 0.2 * min_width:
+            return True
+    return False
 
 
 def extract_text_blocks(
@@ -218,9 +256,9 @@ def extract_text_blocks(
     """把 OCR 结果整理成多个可独立翻译的文本块（按从上到下、从左到右排序）。
 
     - 过滤低置信度、纯数字/符号、已是目标语言、UI 噪声（FPS/ConfigAutoSkip 等）的文本
-    - 同一水平行的碎片按 x 合并
+    - 同一水平行且距离近的碎片按 x 合并；同一行但相隔很远的文字（左右两栏 HUD）分开
     - 紧挨着的多行（双行字幕/对话）合并成一块 dialogue
-    - 间距较大的行（菜单项、不同 HUD）各自成块，便于分别翻译、分别显示
+    - 多个短行垂直排列（菜单项/按钮/独立 HUD 行）各自成块，便于分别翻译、分别显示
     """
     lines = _collect_lines(
         items,
@@ -233,14 +271,24 @@ def extract_text_blocks(
         return []
 
     lines.sort(key=lambda line: (line.cy, line.x1))
+
+    def same_row_fragment(line: _Line, group: list[_Line]) -> bool:
+        for ref in group:
+            overlap = min(line.y2, ref.y2) - max(line.y1, ref.y1)
+            same_row = overlap >= 0.45 * min(line.height, ref.height) or abs(line.cy - ref.cy) <= 0.5 * max(
+                line.height, ref.height
+            )
+            if not same_row:
+                continue
+            gap_x = max(line.x1 - ref.x2, ref.x1 - line.x2)
+            if gap_x <= 2.5 * max(line.height, ref.height):
+                return True
+        return False
+
     groups: list[list[_Line]] = []
     for line in lines:
         for group in groups:
-            ref = group[-1]
-            overlap = min(line.y2, ref.y2) - max(line.y1, ref.y1)
-            if overlap >= 0.45 * min(line.height, ref.height) or abs(line.cy - ref.cy) <= 0.5 * max(
-                line.height, ref.height
-            ):
+            if same_row_fragment(line, group):
                 group.append(line)
                 break
         else:
@@ -269,26 +317,32 @@ def extract_text_blocks(
         rows.append((text, bbox, min(line.score for line in group)))
 
     rows.sort(key=lambda row: (row[1][1], row[1][0]))
+    menu_flags = [_is_menu_row_list(rows, i) for i in range(len(rows))]
 
-    blocks: list[list[tuple[str, tuple[float, float, float, float], float]]] = []
-    for row in rows:
+    blocks: list[list[tuple[int, str, tuple[float, float, float, float], float]]] = []
+    for idx, row in enumerate(rows):
         if blocks:
-            prev_text, prev_box, _ = blocks[-1][-1]
+            prev_idx, _prev_text, prev_box, _ = blocks[-1][-1]
             gap = row[1][1] - prev_box[3]
             line_height = min(prev_box[3] - prev_box[1], row[1][3] - row[1][1])
-            # 水平方向要有重叠才认为是同一段的多行（避免把左右两栏文字拼在一起）
+            # 水平方向要有较高重叠才认为是同一段的多行（避免把左右两栏、上下错位的文本拼在一起）
             overlap_x = min(prev_box[2], row[1][2]) - max(prev_box[0], row[1][0])
             min_width = max(1.0, min(prev_box[2] - prev_box[0], row[1][2] - row[1][0]))
-            if gap <= _MERGE_GAP_RATIO * max(1.0, line_height) and overlap_x >= 0.2 * min_width:
-                blocks[-1].append(row)
+            if (
+                not menu_flags[idx]
+                and not menu_flags[prev_idx]
+                and gap <= _MERGE_GAP_RATIO * max(1.0, line_height)
+                and overlap_x >= 0.5 * min_width
+            ):
+                blocks[-1].append((idx, row[0], row[1], row[2]))
                 continue
-        blocks.append([row])
+        blocks.append([(idx, row[0], row[1], row[2])])
 
     result: list[TextBlock] = []
     for block in blocks:
         seen: set[str] = set()
         ordered: list[str] = []
-        for text, _, _ in block:
+        for _, text, _, _ in block:
             key = text.casefold()
             if key in seen:
                 continue
@@ -297,10 +351,10 @@ def extract_text_blocks(
         if not ordered:
             continue
         bbox = (
-            min(b[0] for _, b, _ in block),
-            min(b[1] for _, b, _ in block),
-            max(b[2] for _, b, _ in block),
-            max(b[3] for _, b, _ in block),
+            min(b[0] for _, _, b, _ in block),
+            min(b[1] for _, _, b, _ in block),
+            max(b[2] for _, _, b, _ in block),
+            max(b[3] for _, _, b, _ in block),
         )
         text = clean_ocr_text(" ".join(ordered))
         if not text:
@@ -311,7 +365,7 @@ def extract_text_blocks(
             kind = "menu"
         else:
             kind = "text"
-        result.append(TextBlock(text=text, bbox=bbox, kind=kind, score=min(s for _, _, s in block)))
+        result.append(TextBlock(text=text, bbox=bbox, kind=kind, score=min(s for _, _, _, s in block)))
 
     result.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
     if len(result) > _MAX_BLOCKS:

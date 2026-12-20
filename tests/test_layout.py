@@ -108,6 +108,53 @@ class TextBlockTests(unittest.TestCase):
         self.assertEqual([b.text for b in blocks], ["The thick fog was crowded with blurry figures."])
         self.assertEqual(blocks[0].kind, "text")
 
+    def test_far_apart_same_row_text_stays_separate_blocks(self):
+        # 同一水平行但相距很远（左右两栏 HUD），不能拼成一块
+        items = [
+            item("HP 100/100", 40, 60, 190, 90),
+            item("Day 12  Spring", 950, 60, 1140, 90),
+        ]
+        blocks = extract_text_blocks(items, frame_size=(1280, 720))
+        self.assertEqual([b.text for b in blocks], ["HP 100/100", "Day 12 Spring"])
+
+    def test_full_frame_busy_scene_splits_every_text_independently(self):
+        # 全屏扫描：HUD、任务提示、画面中间旁白、道具说明、菜单项全部各自成块
+        items = [
+            item("HP 100/100", 40, 34, 190, 64),
+            item("Gold: 1250", 40, 76, 190, 106),
+            item("Objective: Defend the gate", 40, 118, 360, 146),
+            item("Day 12  Spring", 950, 34, 1140, 64),
+            item("The thick fog was crowded with blurry figures.", 300, 310, 980, 348),
+            item("Press E to interact", 500, 444, 770, 478),
+            item("Sword of Dawn  Attack +15", 850, 276, 1150, 306),
+            item("Start", 560, 530, 640, 562),
+            item("Continue", 550, 570, 665, 602),
+            item("Credits", 565, 610, 650, 642),
+            item("Exit Game", 550, 650, 675, 682),
+        ]
+        blocks = extract_text_blocks(items, frame_size=(1280, 720))
+        self.assertEqual(
+            [b.text for b in blocks],
+            [
+                "HP 100/100",
+                "Day 12 Spring",
+                "Gold: 1250",
+                "Objective: Defend the gate",
+                "Sword of Dawn Attack +15",
+                "The thick fog was crowded with blurry figures.",
+                "Press E to interact",
+                "Start",
+                "Continue",
+                "Credits",
+                "Exit Game",
+            ],
+        )
+        # 菜单短行保持 menu 类型，画面中间旁白保持 text 类型
+        by_text = {b.text: b for b in blocks}
+        self.assertEqual(by_text["Start"].kind, "menu")
+        self.assertEqual(by_text["Exit Game"].kind, "menu")
+        self.assertEqual(by_text["The thick fog was crowded with blurry figures."].kind, "text")
+
 
 class OverlayGeometryTests(unittest.TestCase):
     TARGET = QRect(0, 0, 1280, 720)
