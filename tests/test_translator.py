@@ -10,6 +10,7 @@ from gamesub.translator import (
     TranslationError,
     TranslationService,
     build_system_prompt,
+    is_valid_translation,
 )
 
 
@@ -108,6 +109,58 @@ class OllamaTranslatorTests(unittest.TestCase):
         session = FakeSession([FakeResponse(200, {"models": [{"name": "qwen2.5:1.5b"}, {"name": "qwen2.5:3b"}]})])
         translator = OllamaTranslator(config(), session=session)
         self.assertEqual(translator.list_models(), ["qwen2.5:1.5b", "qwen2.5:3b"])
+
+    def test_english_copy_retries_with_strict_prompt(self):
+        session = FakeSession(
+            [
+                FakeResponse(200, {"message": {"content": "Start"}}),
+                FakeResponse(200, {"message": {"content": "开始游戏"}}),
+            ]
+        )
+        translator = OllamaTranslator(config(), session=session)
+        self.assertEqual(translator.translate("Start"), "开始游戏")
+        self.assertEqual(len(session.calls), 2)
+        first_prompt = session.calls[0][2]["json"]["messages"][0]["content"]
+        second_prompt = session.calls[1][2]["json"]["messages"][0]["content"]
+        self.assertNotIn("绝对不能照抄", first_prompt)
+        self.assertIn("绝对不能照抄", second_prompt)
+
+    def test_raises_when_model_keeps_english_output(self):
+        session = FakeSession(
+            [
+                FakeResponse(200, {"message": {"content": "Start"}}),
+                FakeResponse(200, {"message": {"content": "Start"}}),
+                FakeResponse(200, {"message": {"content": "Start"}}),
+            ]
+        )
+        translator = OllamaTranslator(config(), session=session)
+        with self.assertRaises(TranslationError) as ctx:
+            translator.translate("Start")
+        self.assertIn("目标语言", str(ctx.exception))
+        self.assertEqual(len(session.calls), 3)
+
+    def test_falls_back_to_simple_prompt_when_strict_still_english(self):
+        session = FakeSession(
+            [
+                FakeResponse(200, {"message": {"content": "G-Geez! This is important."}}),
+                FakeResponse(200, {"message": {"content": "Geez! This is important."}}),
+                FakeResponse(200, {"message": {"content": "哎呀！这很重要。"}}),
+            ]
+        )
+        translator = OllamaTranslator(config(), session=session)
+        self.assertEqual(translator.translate("G-Geez! This is important."), "哎呀！这很重要。")
+        self.assertEqual(len(session.calls), 3)
+        third_prompt = session.calls[2][2]["json"]["messages"][0]["content"]
+        self.assertIn("把下面的", third_prompt)
+
+    def test_is_valid_translation(self):
+        self.assertTrue(is_valid_translation("Start", "开始游戏", "zh-CN"))
+        self.assertTrue(is_valid_translation("Start", "开始 Start", "zh-CN"))
+        self.assertFalse(is_valid_translation("Start", "Start", "zh-CN"))
+        self.assertFalse(is_valid_translation("Hold the line!", "Hold the line!", "zh-CN"))
+        self.assertTrue(is_valid_translation("Hold the line!", "守住防线", "zh-CN"))
+        self.assertTrue(is_valid_translation("こんにちは", "你好", "zh-CN"))
+        self.assertTrue(is_valid_translation("你好", "Hello", "en"))
 
 
 class OpenAICompatTests(unittest.TestCase):

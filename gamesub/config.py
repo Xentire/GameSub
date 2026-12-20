@@ -42,7 +42,8 @@ class AppConfig:
     timeout_s: float = 90.0
 
     # 采帧 / OCR
-    band_ratio: float = 0.32  # 只 OCR 窗口底部这一比例的区域
+    scan_mode: str = "full"  # full=全屏（字幕/菜单/画面中间文字）；bottom=仅底部字幕区（省 CPU）
+    band_ratio: float = 0.32  # bottom 模式下只 OCR 窗口底部这一比例的区域
     interval_ms: int = 280  # 采帧 + OCR 循环间隔
     ocr_min_score: float = 0.5
     clear_after_s: float = 2.2  # 多久没识别到字幕就清空覆盖层

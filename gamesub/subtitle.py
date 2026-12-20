@@ -59,6 +59,52 @@ class _Line:
         return max(1.0, self.y2 - self.y1)
 
 
+@dataclass(slots=True)
+class TextBlock:
+    """一帧画面中可独立翻译的一块文字（一句对话、一个菜单项、一条提示等）。"""
+
+    text: str
+    bbox: tuple[float, float, float, float]
+    kind: str = "text"  # dialogue=多行对话；menu=短单行文本（菜单项/按钮）；text=其他单行文本
+    score: float = 0.0
+
+
+# 游戏 UI 边框/按钮/调试信息等噪声，整块匹配才过滤，避免误伤正常台词
+_UI_NOISE_COMPACT = {
+    "auto",
+    "skip",
+    "config",
+    "configautoskip",
+    "autoskip",
+    "skipconfig",
+    "configskip",
+    "systemsettingshelp",
+}
+_UI_NOISE_PATTERNS = (
+    re.compile(r"^fps\b[\s\d|:.,/\-]*$", re.IGNORECASE),
+    re.compile(r"^system\s+settings\s+help\b", re.IGNORECASE),
+    re.compile(r"\bskip\s*already\s*read\s*text\b", re.IGNORECASE),
+    re.compile(r"^already\s*read\s*text\b", re.IGNORECASE),
+)
+
+
+def _compact_alnum(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text).casefold())
+
+
+def is_ui_noise(text: str) -> bool:
+    """判断是否为游戏窗口边框、按钮、FPS 计数等不应翻译的 UI 噪声。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    compact = _compact_alnum(raw)
+    if compact and (compact in _UI_NOISE_COMPACT or compact.startswith("configautoskip")):
+        return True
+    if compact.startswith("systemsettingshelp") or "skipalreadyreadtext" in compact:
+        return True
+    return any(pattern.search(raw) for pattern in _UI_NOISE_PATTERNS)
+
+
 def _rect(box: Sequence[Sequence[float]]) -> tuple[float, float, float, float]:
     xs = [float(point[0]) for point in box]
     ys = [float(point[1]) for point in box]
@@ -104,6 +150,8 @@ def should_keep_text(
         return False
     if not text:
         return False
+    if is_ui_noise(text):
+        return False
     letters = _letters(text)
     if len(letters) < 2:
         return False
@@ -129,7 +177,9 @@ def _collect_lines(
     min_score: float,
     source_language: str,
     target_language: str,
+    frame_size: tuple[int, int] | None = None,
 ) -> list[_Line]:
+    frame_w, frame_h = frame_size if frame_size else (0, 0)
     lines: list[_Line] = []
     for item in items:
         text = clean_ocr_text(item.text)
@@ -142,31 +192,45 @@ def _collect_lines(
         ):
             continue
         x1, y1, x2, y2 = _rect(item.box)
+        # 过大的艺术字/标题 logo 不是台词，避免整屏 OCR 时把游戏 logo 当字幕翻译
+        if frame_h > 0 and (y2 - y1) > max(80.0, frame_h * 0.12):
+            continue
+        if frame_w > 0 and (x2 - x1) > frame_w * 0.9 and (y2 - y1) > frame_h * 0.08:
+            continue
         lines.append(_Line(text=text, score=item.score, x1=x1, y1=y1, x2=x2, y2=y2))
     return lines
 
 
-def extract_subtitle_with_box(
+# 相邻两行间距小于该比例（相对行高）才视为同一段多行字幕；
+# 菜单项之间的行距通常更大（约 0.4~0.55 倍行高），会被拆成独立文本块。
+_MERGE_GAP_RATIO = 0.35
+_MAX_BLOCKS = 12
+
+
+def extract_text_blocks(
     items: Iterable[OcrItem],
     *,
     min_score: float = 0.5,
     source_language: str = "en",
     target_language: str = "zh-CN",
-) -> tuple[str, tuple[float, float, float, float] | None]:
-    """把 OCR 结果整理成一条字幕文本，并返回字幕在输入图像中的外接框 (x1, y1, x2, y2)。
+    frame_size: tuple[int, int] | None = None,
+) -> list[TextBlock]:
+    """把 OCR 结果整理成多个可独立翻译的文本块（按从上到下、从左到右排序）。
 
-    - 过滤低置信度、纯数字/符号、已是目标语言的文本
-    - 同一水平行的碎片按 x 合并；多行按 y 从上到下拼接
-    - 重复文本去重
+    - 过滤低置信度、纯数字/符号、已是目标语言、UI 噪声（FPS/ConfigAutoSkip 等）的文本
+    - 同一水平行的碎片按 x 合并
+    - 紧挨着的多行（双行字幕/对话）合并成一块 dialogue
+    - 间距较大的行（菜单项、不同 HUD）各自成块，便于分别翻译、分别显示
     """
     lines = _collect_lines(
         items,
         min_score=min_score,
         source_language=source_language,
         target_language=target_language,
+        frame_size=frame_size,
     )
     if not lines:
-        return "", None
+        return []
 
     lines.sort(key=lambda line: (line.cy, line.x1))
     groups: list[list[_Line]] = []
@@ -182,7 +246,7 @@ def extract_subtitle_with_box(
         else:
             groups.append([line])
 
-    rows: list[tuple[str, tuple[float, float, float, float]]] = []
+    rows: list[tuple[str, tuple[float, float, float, float], float]] = []
     for group in groups:
         group.sort(key=lambda line: line.x1)
         parts = [group[0].text]
@@ -202,26 +266,29 @@ def extract_subtitle_with_box(
             max(line.x2 for line in group),
             max(line.y2 for line in group),
         )
-        rows.append((text, bbox))
+        rows.append((text, bbox, min(line.score for line in group)))
 
-    rows.sort(key=lambda row: row[1][1])
-    # 相邻行间距近的视为同一段（如双行字幕）；间距远的是画面上其他文字（HUD/提示），单独成块
-    blocks: list[list[tuple[str, tuple[float, float, float, float]]]] = []
+    rows.sort(key=lambda row: (row[1][1], row[1][0]))
+
+    blocks: list[list[tuple[str, tuple[float, float, float, float], float]]] = []
     for row in rows:
         if blocks:
-            prev = blocks[-1][-1][1]
-            gap = row[1][1] - prev[3]
-            line_height = max(prev[3] - prev[1], row[1][3] - row[1][1], 1.0)
-            if gap <= 1.5 * line_height:
+            prev_text, prev_box, _ = blocks[-1][-1]
+            gap = row[1][1] - prev_box[3]
+            line_height = min(prev_box[3] - prev_box[1], row[1][3] - row[1][1])
+            # 水平方向要有重叠才认为是同一段的多行（避免把左右两栏文字拼在一起）
+            overlap_x = min(prev_box[2], row[1][2]) - max(prev_box[0], row[1][0])
+            min_width = max(1.0, min(prev_box[2] - prev_box[0], row[1][2] - row[1][0]))
+            if gap <= _MERGE_GAP_RATIO * max(1.0, line_height) and overlap_x >= 0.2 * min_width:
                 blocks[-1].append(row)
                 continue
         blocks.append([row])
 
-    candidates: list[tuple[str, tuple[float, float, float, float]]] = []
+    result: list[TextBlock] = []
     for block in blocks:
         seen: set[str] = set()
         ordered: list[str] = []
-        for text, _ in block:
+        for text, _, _ in block:
             key = text.casefold()
             if key in seen:
                 continue
@@ -230,18 +297,53 @@ def extract_subtitle_with_box(
         if not ordered:
             continue
         bbox = (
-            min(b[0] for _, b in block),
-            min(b[1] for _, b in block),
-            max(b[2] for _, b in block),
-            max(b[3] for _, b in block),
+            min(b[0] for _, b, _ in block),
+            min(b[1] for _, b, _ in block),
+            max(b[2] for _, b, _ in block),
+            max(b[3] for _, b, _ in block),
         )
-        candidates.append((clean_ocr_text(" ".join(ordered)), bbox))
+        text = clean_ocr_text(" ".join(ordered))
+        if not text:
+            continue
+        if len(block) > 1:
+            kind = "dialogue"
+        elif len(text) <= 32:
+            kind = "menu"
+        else:
+            kind = "text"
+        result.append(TextBlock(text=text, bbox=bbox, kind=kind, score=min(s for _, _, s in block)))
 
-    if not candidates:
+    result.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+    if len(result) > _MAX_BLOCKS:
+        # 极端画面文字很多时，保留面积较大的若干块，避免一帧翻译几十次
+        result = sorted(result, key=lambda b: (b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1]), reverse=True)[
+            :_MAX_BLOCKS
+        ]
+        result.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+    return result
+
+
+def extract_subtitle_with_box(
+    items: Iterable[OcrItem],
+    *,
+    min_score: float = 0.5,
+    source_language: str = "en",
+    target_language: str = "zh-CN",
+    frame_size: tuple[int, int] | None = None,
+) -> tuple[str, tuple[float, float, float, float] | None]:
+    """兼容旧接口：从文本块中取最靠下的一块作为字幕，返回 (文本, 外接框)。"""
+    blocks = extract_text_blocks(
+        items,
+        min_score=min_score,
+        source_language=source_language,
+        target_language=target_language,
+        frame_size=frame_size,
+    )
+    if not blocks:
         return "", None
     # 字幕通常在画面底部：取最靠下的一块（同高时取更宽的）
-    text, bbox = max(candidates, key=lambda c: (c[1][3], c[1][2] - c[1][0]))
-    return text, bbox
+    best = max(blocks, key=lambda b: (b.bbox[3], b.bbox[2] - b.bbox[0]))
+    return best.text, best.bbox
 
 
 def ocr_boxes(items: Iterable[OcrItem]) -> list[tuple[float, float, float, float]]:
@@ -261,6 +363,7 @@ def extract_subtitle(
     min_score: float = 0.5,
     source_language: str = "en",
     target_language: str = "zh-CN",
+    frame_size: tuple[int, int] | None = None,
 ) -> str:
     """把 OCR 结果整理成一条字幕文本（只要文本，不要位置）。"""
     text, _ = extract_subtitle_with_box(
@@ -268,6 +371,7 @@ def extract_subtitle(
         min_score=min_score,
         source_language=source_language,
         target_language=target_language,
+        frame_size=frame_size,
     )
     return text
 

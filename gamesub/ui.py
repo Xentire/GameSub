@@ -70,12 +70,12 @@ class MainWindow(QMainWindow):
 
         self.config = AppConfig.load()
         self.cache = TranslationCache()
-        self.overlay = SubtitleOverlay()
+        self.overlay = SubtitleOverlayManager()
         self.worker: PipelineWorker | None = None
         self._running = False
         self._active_config: AppConfig | None = None
         self._last_translation = ""
-        self._last_layout: dict | None = None
+        self._last_payload: dict | None = None
         self._hotkey_id = 0x4753  # "GS"
         self._hotkey_registered = False
         self._loading = False
@@ -377,6 +377,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_loading", False):
             return
         cfg = self._collect_config()
+        self.band_slider.setEnabled(cfg.scan_mode == "bottom")
         self.overlay.apply_style(
             mode=cfg.subtitle_mode,
             font_size=cfg.font_size,
@@ -498,8 +499,8 @@ class MainWindow(QMainWindow):
         self.config.save()
         self._active_config = cfg
         self._last_translation = ""
-        self._last_layout: dict | None = None
-        self.overlay.clear_subtitle()
+        self._last_payload = None
+        self.overlay.clear()
         self.overlay.apply_style(
             mode=cfg.subtitle_mode,
             font_size=cfg.font_size,
@@ -596,44 +597,13 @@ class MainWindow(QMainWindow):
             return
         foreground = windows.is_foreground(cfg.window_hwnd) and not windows.is_minimized(cfg.window_hwnd)
         rect = windows.get_client_rect(cfg.window_hwnd)
-        if foreground and rect and self._last_translation:
-            qrect = QRect(*rect)
-            self.overlay.set_target_rect(qrect)
-            if cfg.subtitle_mode == "bilingual" and self._last_layout:
-                left, top, width, height = rect
-                source = self._last_layout.get("subtitle")
-                if source:
-                    x1, y1, x2, y2 = source
-                    self.overlay.set_source_rect(
-                        QRectF(
-                            left + x1 * width,
-                            top + y1 * height,
-                            max(1.0, (x2 - x1) * width),
-                            max(1.0, (y2 - y1) * height),
-                        )
-                    )
-                else:
-                    self.overlay.set_source_rect(None)
-                obstacles = []
-                for item in self._last_layout.get("obstacles") or []:
-                    ox1, oy1, ox2, oy2 = item
-                    obstacles.append(
-                        QRectF(
-                            left + ox1 * width,
-                            top + oy1 * height,
-                            max(1.0, (ox2 - ox1) * width),
-                            max(1.0, (oy2 - oy1) * height),
-                        )
-                    )
-                self.overlay.set_obstacles(obstacles)
-            else:
-                self.overlay.set_source_rect(None)
-                self.overlay.set_obstacles([])
-            if self.overlay.current_text() != self._last_translation:
-                self.overlay.set_subtitle(self._last_translation)
-            if not self.overlay.isVisible():
-                self.overlay.show()
-                self.overlay.raise_()
+        payload = self._last_payload
+        if foreground and rect and payload and payload.get("items"):
+            self.overlay.set_scene(
+                QRect(*rect),
+                payload.get("items") or [],
+                payload.get("obstacles") or [],
+            )
         else:
             self.overlay.set_target_rect(None)
 

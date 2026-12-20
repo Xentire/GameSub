@@ -9,7 +9,7 @@ from collections import OrderedDict
 import requests
 
 from .config import AppConfig
-from .subtitle import clean_translation, normalize_text
+from .subtitle import cjk_ratio, clean_translation, latin_ratio, normalize_text
 
 _logger = logging.getLogger("gamesub.translator")
 
@@ -33,18 +33,68 @@ class TranslationError(RuntimeError):
     pass
 
 
-def build_system_prompt(source_language: str, target_language: str) -> str:
+def build_system_prompt(
+    source_language: str, target_language: str, *, strict: bool = False, simple: bool = False
+) -> str:
     target = LANGUAGE_NAMES.get(target_language, target_language)
     source = LANGUAGE_NAMES.get(source_language, source_language)
+    if simple:
+        if source_language == "auto":
+            return f"把下面的文本翻译成{target}，只输出{target}译文，不要输出原文："
+        return f"把下面的{source}翻译成{target}，只输出{target}译文，不要输出{source}原文："
     if source_language == "auto":
-        return (
+        base = (
             f"你是专业的游戏字幕翻译。把用户给出的台词翻译成{target}，自然口语化，"
             "只输出译文，不要解释，不要加引号，不要保留原文。"
         )
-    return (
-        f"你是专业的游戏字幕翻译。把用户给出的{source}台词翻译成{target}，自然口语化，"
-        "只输出译文，不要解释，不要加引号，不要保留原文。"
-    )
+    else:
+        base = (
+            f"你是专业的游戏字幕翻译。把用户给出的{source}台词翻译成{target}，自然口语化，"
+            "只输出译文，不要解释，不要加引号，不要保留原文。"
+        )
+    if strict:
+        base += f" 注意：必须使用{target}输出，绝对不能照抄{source}原文，不能输出原文或中英混杂。"
+    return base
+
+
+def is_valid_translation(source_text: str, translation: str, target_language: str) -> bool:
+    """校验模型输出是否真的翻译成了目标语言，拦截小模型常见的“英译英”/原样照抄。"""
+    text = (translation or "").strip()
+    if not text:
+        return False
+    source_norm = normalize_text(source_text)
+    if source_norm and normalize_text(text) == source_norm:
+        return False
+    target = (target_language or "").casefold()
+    if target.startswith("zh"):
+        has_cjk = any("\u3400" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff" for ch in text)
+        return has_cjk and cjk_ratio(text) >= 0.25
+    if target.startswith("ja"):
+        return any(
+            "\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u9fff" for ch in text
+        )
+    if target.startswith("ko"):
+        return any("\uac00" <= ch <= "\ud7af" for ch in text)
+    if target.startswith("ru"):
+        return any("\u0400" <= ch <= "\u04ff" for ch in text)
+    if target.startswith(("en", "fr", "de", "es", "pt")):
+        return latin_ratio(text) >= 0.5
+    return True
+
+
+def _translate_validated(request, config: AppConfig, text: str) -> str:
+    """调用模型并校验输出语言；不通过时依次用严格提示词、极简提示词重试。"""
+    attempts = ((False, False), (True, False), (False, True))
+    last_cleaned = ""
+    for strict, simple in attempts:
+        cleaned = clean_translation(request(text, strict=strict, simple=simple))
+        if cleaned and is_valid_translation(text, cleaned, config.target_language):
+            return cleaned
+        if cleaned:
+            last_cleaned = cleaned
+    if not last_cleaned:
+        raise TranslationError("模型返回了空译文")
+    raise TranslationError(f"模型没有翻译成目标语言（{text!r} → {last_cleaned!r}）")
 
 
 def _looks_like_qwen35(model: str) -> bool:
@@ -69,7 +119,7 @@ class OllamaTranslator:
         self.session = session or requests.Session()
         self._supports_think: bool | None = None
 
-    def _payload(self, text: str) -> dict:
+    def _payload(self, text: str, *, strict: bool = False, simple: bool = False) -> dict:
         options: dict = {
             "temperature": 0,
             "num_ctx": int(self.config.num_ctx),
@@ -83,7 +133,15 @@ class OllamaTranslator:
             "keep_alive": self.config.keep_alive,
             "options": options,
             "messages": [
-                {"role": "system", "content": build_system_prompt(self.config.source_language, self.config.target_language)},
+                {
+                    "role": "system",
+                    "content": build_system_prompt(
+                        self.config.source_language,
+                        self.config.target_language,
+                        strict=strict,
+                        simple=simple,
+                    ),
+                },
                 {"role": "user", "content": text},
             ],
         }
@@ -117,16 +175,16 @@ class OllamaTranslator:
         except (requests.RequestException, ValueError) as exc:
             raise TranslationError(_friendly_http_error(exc, self.base_url, self.config.model)) from exc
 
+    def _request(self, text: str, *, strict: bool = False, simple: bool = False) -> str:
+        data = self._post_chat(self._payload(text, strict=strict, simple=simple))
+        return str(data.get("message", {}).get("content", ""))
+
     def translate(self, text: str) -> str:
-        data = self._post_chat(self._payload(text))
-        content = str(data.get("message", {}).get("content", ""))
-        cleaned = clean_translation(content)
-        if not cleaned:
-            raise TranslationError("模型返回了空译文")
-        return cleaned
+        return _translate_validated(self._request, self.config, text)
 
     def warmup(self) -> None:
-        self.translate("Hello.")
+        # 预热只负责把模型加载进显存/内存，不校验输出语言
+        self._request("Hello.", strict=False)
 
     def list_models(self) -> list[str]:
         try:
@@ -146,12 +204,20 @@ class OpenAICompatTranslator:
         self.base_url = config.openai_base_url.rstrip("/")
         self.session = session or requests.Session()
 
-    def _payload(self, text: str) -> dict:
+    def _payload(self, text: str, *, strict: bool = False, simple: bool = False) -> dict:
         payload: dict = {
             "model": self.config.model,
             "temperature": 0,
             "messages": [
-                {"role": "system", "content": build_system_prompt(self.config.source_language, self.config.target_language)},
+                {
+                    "role": "system",
+                    "content": build_system_prompt(
+                        self.config.source_language,
+                        self.config.target_language,
+                        strict=strict,
+                        simple=simple,
+                    ),
+                },
                 {"role": "user", "content": text},
             ],
         }
@@ -159,26 +225,31 @@ class OpenAICompatTranslator:
             payload["reasoning_effort"] = "none"
         return payload
 
-    def translate(self, text: str) -> str:
+    def _request(self, text: str, *, strict: bool = False, simple: bool = False) -> str:
         url = f"{self.base_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.config.openai_api_key or 'local'}",
             "Content-Type": "application/json",
         }
         try:
-            response = self.session.post(url, headers=headers, json=self._payload(text), timeout=(3, self.config.timeout_s))
+            response = self.session.post(
+                url,
+                headers=headers,
+                json=self._payload(text, strict=strict, simple=simple),
+                timeout=(3, self.config.timeout_s),
+            )
             response.raise_for_status()
             data = response.json()
             content = data["choices"][0]["message"]["content"]
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
             raise TranslationError(_friendly_http_error(exc, self.base_url, self.config.model)) from exc
-        cleaned = clean_translation(str(content or ""))
-        if not cleaned:
-            raise TranslationError("模型返回了空译文")
-        return cleaned
+        return str(content or "")
+
+    def translate(self, text: str) -> str:
+        return _translate_validated(self._request, self.config, text)
 
     def warmup(self) -> None:
-        self.translate("Hello.")
+        self._request("Hello.", strict=False)
 
     def list_models(self) -> list[str]:
         try:

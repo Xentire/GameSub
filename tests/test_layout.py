@@ -1,9 +1,19 @@
+import os
 import unittest
 
-from PySide6.QtCore import QRect
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from gamesub.overlay import compute_overlay_geometry
-from gamesub.subtitle import OcrItem, extract_subtitle_with_box, ocr_boxes
+from PySide6.QtCore import QRect  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from gamesub.overlay import SubtitleOverlayManager, compute_overlay_geometry  # noqa: E402
+from gamesub.subtitle import (  # noqa: E402
+    OcrItem,
+    extract_subtitle_with_box,
+    extract_text_blocks,
+    is_ui_noise,
+    ocr_boxes,
+)
 
 
 def item(text, x1, y1, x2, y2, score=0.95):
@@ -46,6 +56,57 @@ class SubtitleBoxTests(unittest.TestCase):
         boxes = ocr_boxes(items)
         self.assertEqual(len(boxes), 2)
         self.assertEqual(boxes[1], (900, 640, 1100, 670))
+
+
+class TextBlockTests(unittest.TestCase):
+    def test_splits_menu_rows_into_independent_blocks(self):
+        items = [
+            item("Start", 380, 450, 430, 468),
+            item("Continue", 360, 482, 450, 510),
+            item("Alice's Mansion", 332, 521, 479, 548),
+            item("Credits", 368, 561, 440, 586),
+            item("Exit Game", 353, 600, 456, 626),
+        ]
+        blocks = extract_text_blocks(items, frame_size=(802, 653))
+        self.assertEqual(
+            [b.text for b in blocks],
+            ["Start", "Continue", "Alice's Mansion", "Credits", "Exit Game"],
+        )
+        self.assertTrue(all(b.kind == "menu" for b in blocks))
+
+    def test_filters_ui_noise_and_keeps_dialogue(self):
+        for noise in (
+            "ConfigAutoSkip",
+            "Auto",
+            "Skip",
+            "Config",
+            "FPS 135 179 349|0200",
+            "System Settings Help Skip Already Read Text[off](M)",
+        ):
+            self.assertTrue(is_ui_noise(noise), noise)
+        self.assertFalse(is_ui_noise("Start"))
+        self.assertFalse(is_ui_noise("G-Geez!"))
+
+        items = [
+            item("ConfigAutoSkip", 336, 508, 537, 542),
+            item("Auto", 762, 549, 795, 563),
+            item("Skip", 766, 571, 792, 587),
+            item("G-Geez!", 224, 553, 310, 580),
+            item("This is important, Nobunaga!", 225, 578, 516, 606),
+        ]
+        blocks = extract_text_blocks(items, frame_size=(802, 653))
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0].text, "G-Geez! This is important, Nobunaga!")
+        self.assertEqual(blocks[0].kind, "dialogue")
+
+    def test_full_frame_finds_center_text_and_skips_logo(self):
+        items = [
+            item("SENGOKU", 40, 90, 768, 314, score=0.6),
+            item("The thick fog was crowded with blurry figures.", 164, 329, 636, 358),
+        ]
+        blocks = extract_text_blocks(items, frame_size=(802, 653))
+        self.assertEqual([b.text for b in blocks], ["The thick fog was crowded with blurry figures."])
+        self.assertEqual(blocks[0].kind, "text")
 
 
 class OverlayGeometryTests(unittest.TestCase):
@@ -94,6 +155,68 @@ class OverlayGeometryTests(unittest.TestCase):
         source = QRect(300, 630, 680, 40)
         rect = compute_overlay_geometry(self.TARGET, 1152, 58, source, [])
         self.assertFalse(rect.intersects(source))
+
+    def test_menu_item_placed_beside_source_when_rows_above_and_below(self):
+        source = QRect(600, 300, 80, 24)
+        obstacles = [
+            source,
+            QRect(580, 250, 120, 28),
+            QRect(580, 350, 120, 28),
+        ]
+        rect = compute_overlay_geometry(
+            self.TARGET, 120, 40, source, obstacles, prefer_side=True
+        )
+        for obstacle in obstacles:
+            self.assertFalse(rect.intersects(obstacle))
+        self.assertTrue(rect.right() < source.left() or rect.left() > source.right())
+
+
+class OverlayManagerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_menu_items_each_get_overlay_without_overlap(self):
+        target = QRect(100, 100, 1280, 720)
+        rows = [
+            ("Start", "开始游戏", (600, 300, 680, 324)),
+            ("Continue", "继续游戏", (590, 342, 690, 370)),
+            ("Alice's Mansion", "爱丽丝庄园", (570, 388, 710, 416)),
+            ("Credits", "制作人员", (595, 434, 685, 460)),
+            ("Exit Game", "退出游戏", (585, 478, 695, 506)),
+        ]
+        w, h = 1280, 720
+        items = [
+            {
+                "original": text,
+                "translated": translated,
+                "source": (x1 / w, y1 / h, x2 / w, y2 / h),
+                "kind": "menu",
+            }
+            for text, translated, (x1, y1, x2, y2) in rows
+        ]
+        obstacles = [item["source"] for item in items]
+
+        manager = SubtitleOverlayManager()
+        try:
+            manager.set_scene(target, items, obstacles)
+            self.app.processEvents()
+            active = manager.active_items()
+            self.assertEqual(len(active), 5)
+            self.assertEqual(manager.visible_count(), 5)
+
+            source_rects = [
+                QRect(100 + x1, 100 + y1, x2 - x1, y2 - y1) for _, _, (x1, y1, x2, y2) in rows
+            ]
+            geos = [overlay.geometry() for _, overlay in active]
+            for geo in geos:
+                for source in source_rects:
+                    self.assertFalse(geo.intersects(source), f"{geo.getRect()} overlaps {source.getRect()}")
+            for i, geo in enumerate(geos):
+                for other in geos[i + 1 :]:
+                    self.assertFalse(geo.intersects(other), f"{geo.getRect()} overlaps {other.getRect()}")
+        finally:
+            manager.close()
 
 
 if __name__ == "__main__":

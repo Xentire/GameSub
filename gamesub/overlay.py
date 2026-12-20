@@ -31,18 +31,20 @@ def compute_overlay_geometry(
     *,
     mode: str = "bilingual",
     bottom_margin: float = 0.06,
+    prefer_side: bool = False,
 ) -> QRect:
     """计算覆盖层位置（逻辑像素）。
 
     - ``bilingual``：译文显示在 OCR 定位到的原文字幕附近，且不与任何 OCR 文字框
-      （原字幕、其他英文文本、HUD 等 ``obstacles``）重叠。优先正上方，其次正下方，
-      再逐步远离原字幕，并允许小幅横向平移。
+      （原字幕、其他英文文本、HUD 等 ``obstacles``）重叠。候选位置包括原文正上方、
+      正下方、原文右侧/左侧（菜单项优先放在旁边），再逐步远离并允许小幅平移。
     - ``replace``：译文直接盖在原字幕位置（旧行为）。
     """
     width = max(1, min(int(width), max(1, target.width() - 8)))
     height = max(1, int(height))
     pad = 4
     max_left = target.left() + target.width() - pad - width
+    max_top = target.top() + target.height() - pad - height
 
     if mode == "replace":
         left = target.left() + (target.width() - width) // 2
@@ -57,23 +59,89 @@ def compute_overlay_geometry(
 
     gap = max(6, int(target.height() * 0.012))
     step = max(6, int(target.height() * 0.012))
+    x_step = max(12, int(target.width() * 0.02))
     has_source = source_rect is not None and not source_rect.isEmpty()
-    preferred_x = source_rect.center().x() if has_source else target.center().x()
 
-    # 候选垂直位置：(top, 离原字幕的垂直步数, 区域 0=上方 1=下方 2=兜底)
-    candidates: list[tuple[int, int, int]] = []
+    if prefer_side:
+        region_side_r, region_side_l, region_above, region_below = 0, 1, 2, 3
+    else:
+        region_above, region_below, region_side_r, region_side_l = 0, 1, 2, 3
+
+    def _x_candidates(center_x: float) -> list[tuple[int, int]]:
+        base_left = round(center_x - width / 2)
+        max_shift = max(0, (target.width() - width) // 2 - pad)
+        raw: list[tuple[int, int]] = [(base_left, 0)]
+        shift = x_step
+        while shift <= max_shift:
+            raw.append((base_left + shift, shift // x_step))
+            raw.append((base_left - shift, shift // x_step))
+            shift += x_step
+        out: list[tuple[int, int]] = []
+        seen: set[int] = set()
+        for left, steps in raw:
+            left = max(target.left() + pad, min(left, max_left))
+            if left not in seen:
+                seen.add(left)
+                out.append((left, steps))
+        return out
+
+    def _y_candidates(center_y: float) -> list[tuple[int, int]]:
+        base_top = round(center_y - height / 2)
+        max_shift = max(0, (target.height() - height) // 2 - pad)
+        raw: list[tuple[int, int]] = [(base_top, 0)]
+        shift = step
+        while shift <= max_shift:
+            raw.append((base_top + shift, shift // step))
+            raw.append((base_top - shift, shift // step))
+            shift += step
+        out: list[tuple[int, int]] = []
+        seen: set[int] = set()
+        for top, steps in raw:
+            top = max(target.top() + pad, min(top, max_top))
+            if top not in seen:
+                seen.add(top)
+                out.append((top, steps))
+        return out
+
+    # 候选：(rect, 距离步数, 区域优先级)
+    candidates: list[tuple[QRect, int, int]] = []
     if has_source:
+        x_cands = _x_candidates(source_rect.center().x())
+        y_cands = _y_candidates(source_rect.center().y())
+
         above_base = int(source_rect.top()) - gap - height
         k = 0
-        while above_base - k * step >= target.top() + pad and k <= 60:
-            candidates.append((above_base - k * step, k, 0))
+        while above_base - k * step >= target.top() + pad and k <= 80:
+            top = above_base - k * step
+            for left, xsteps in x_cands:
+                candidates.append((QRect(left, top, width, height), k + xsteps, region_above))
             k += 1
+
         below_base = int(source_rect.bottom()) + gap
         k = 0
-        while below_base + k * step + height <= target.bottom() - pad and k <= 60:
-            candidates.append((below_base + k * step, k, 1))
+        while below_base + k * step + height <= target.top() + target.height() - pad and k <= 80:
+            top = below_base + k * step
+            for left, xsteps in x_cands:
+                candidates.append((QRect(left, top, width, height), k + xsteps, region_below))
             k += 1
-    else:
+
+        right_left = int(source_rect.right()) + gap
+        k = 0
+        while right_left + k * x_step + width <= target.left() + target.width() - pad and k <= 80:
+            left = right_left + k * x_step
+            for top, ysteps in y_cands:
+                candidates.append((QRect(left, top, width, height), k + ysteps, region_side_r))
+            k += 1
+
+        left_left = int(source_rect.left()) - gap - width
+        k = 0
+        while left_left - k * x_step >= target.left() + pad and k <= 80:
+            left = left_left - k * x_step
+            for top, ysteps in y_cands:
+                candidates.append((QRect(left, top, width, height), k + ysteps, region_side_l))
+            k += 1
+
+    if not candidates:
         # 还没拿到原文字幕位置时的兜底：按 bottom_margin 再上移约一个字幕行高
         fallback_bottom = (
             target.top()
@@ -81,45 +149,31 @@ def compute_overlay_geometry(
             - int(target.height() * bottom_margin)
             - int(target.height() * 0.055)
         )
-        fallback_top = max(target.top() + pad, fallback_bottom - height)
-        candidates.append((fallback_top, 0, 2))
+        fallback_top = max(target.top() + pad, min(max_top, fallback_bottom - height))
+        for left, xsteps in _x_candidates(target.center().x()):
+            candidates.append((QRect(left, fallback_top, width, height), xsteps, 4))
         k = 1
-        while fallback_top - k * step >= target.top() + pad and k <= 60:
-            candidates.append((fallback_top - k * step, k, 2))
+        while fallback_top - k * step >= target.top() + pad and k <= 80:
+            top = fallback_top - k * step
+            for left, xsteps in _x_candidates(target.center().x()):
+                candidates.append((QRect(left, top, width, height), k + xsteps, 4))
             k += 1
-    if not candidates:
-        candidates.append((target.top() + pad, 999, 2))
-
-    # 离原字幕越近越好；同样距离时上方优先于下方
-    candidates.sort(key=lambda c: (c[1], c[2]))
-
-    # 水平位置：先居中，再左右小幅平移
-    x_step = max(12, int(target.width() * 0.02))
-    max_shift = max(0, (target.width() - width) // 2 - pad)
-    shifts = [0]
-    shift = x_step
-    while shift <= max_shift:
-        shifts.extend((shift, -shift))
-        shift += x_step
 
     best_rect: QRect | None = None
-    best_key: tuple[int, int, int, int] | None = None
-    for top, dist, region in candidates:
-        for x_shift in shifts:
-            left = round(preferred_x - width / 2) + x_shift
-            left = max(target.left() + pad, min(left, max_left))
-            rect = QRect(left, top, width, height)
-            overlap = sum(_overlap_area(rect, obstacle) for obstacle in obs)
-            if overlap == 0:
-                return rect
-            key = (overlap, dist, region, abs(x_shift))
-            if best_key is None or key < best_key:
-                best_key = key
-                best_rect = rect
+    best_key: tuple[int, int, int] | None = None
+    for rect, dist, region in candidates:
+        overlap = sum(_overlap_area(rect, obstacle) for obstacle in obs)
+        key = (overlap, dist, region)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_rect = rect
+            if overlap == 0 and dist == 0 and region == min(region_above, region_below, region_side_r, region_side_l):
+                break
     if best_rect is not None:
         return best_rect
     left = max(target.left() + pad, min(target.left() + (target.width() - width) // 2, max_left))
-    return QRect(left, target.top() + pad, width, height)
+    top = max(target.top() + pad, min(max_top, target.top() + pad))
+    return QRect(left, top, width, height)
 
 
 class SubtitleOverlay(QWidget):
@@ -148,6 +202,7 @@ class SubtitleOverlay(QWidget):
         self._native_ready = False
         self._font_family = "Microsoft YaHei UI"
         self._show_original = False
+        self._prefer_side = False
 
     # ------------------------------------------------------------------ 公共接口
     def apply_style(
@@ -169,30 +224,51 @@ class SubtitleOverlay(QWidget):
         self._relayout()
 
     def set_target_rect(self, rect: QRect | None) -> None:
+        """设置目标窗口客户区（物理屏幕像素）。"""
         if rect is None:
             self._target = None
             self._source_rect = None
             self._obstacles = []
-            self.hide()
+            if self.isVisible():
+                self.hide()
             return
-        logical = self._to_logical_rect(rect)
-        if self._target != logical:
-            self._target = logical
-            self._relayout()
+        self.set_logical_target(self._to_logical_rect(rect))
 
     def set_source_rect(self, rect: QRect | QRectF | None) -> None:
         """设置 OCR 定位到的原文字幕框（物理屏幕像素），bilingual 模式下译文贴在其附近。"""
         if rect is None:
-            logical = None
-        else:
-            logical = self._to_logical_rect(rect)
-        if self._source_rect != logical:
-            self._source_rect = logical
-            self._relayout()
+            self.set_logical_source(None)
+            return
+        self.set_logical_source(self._to_logical_rect(rect))
 
     def set_obstacles(self, rects: list[QRect | QRectF] | None) -> None:
         """设置需要避开的文字框（物理屏幕像素，含原字幕与画面上的其他文字）。"""
         logical = [self._to_logical_rect(rect) for rect in (rects or []) if rect is not None]
+        self.set_logical_obstacles(logical)
+
+    def set_preferred_side(self, prefer: bool) -> None:
+        prefer = bool(prefer)
+        if self._prefer_side != prefer:
+            self._prefer_side = prefer
+            self._relayout()
+
+    def set_logical_target(self, rect: QRect | None) -> None:
+        if rect is None:
+            if self._target is not None:
+                self._target = None
+                self._relayout()
+            return
+        if self._target != rect:
+            self._target = QRect(rect)
+            self._relayout()
+
+    def set_logical_source(self, rect: QRect | None) -> None:
+        if self._source_rect != rect:
+            self._source_rect = QRect(rect) if rect is not None else None
+            self._relayout()
+
+    def set_logical_obstacles(self, rects: list[QRect] | None) -> None:
+        logical = [QRect(rect) for rect in (rects or []) if rect is not None and not rect.isEmpty()]
         if logical != self._obstacles:
             self._obstacles = logical
             self._relayout()
@@ -228,11 +304,12 @@ class SubtitleOverlay(QWidget):
         self._original = original
         self._relayout()
         if self._target is not None and self._text:
-            if not self.isVisible():
-                self.show()
+            # 先设置 WS_EX_NOACTIVATE / TOOLWINDOW / TRANSPARENT，再显示，避免首次 show() 抢走游戏窗口焦点
             if not self._native_ready:
                 self._native_ready = True
                 make_overlay_window(int(self.winId()))
+            if not self.isVisible():
+                self.show()
             self.raise_()
 
     def clear_subtitle(self) -> None:
@@ -265,10 +342,14 @@ class SubtitleOverlay(QWidget):
         target = self._target
         if self._auto_font:
             self._font_px = max(16, min(52, int(target.height() * 0.043)))
-        width = int(target.width() * self._max_width_ratio)
-        width = max(280, min(width, 1600))
         font = self._current_font()
         metrics = QFontMetrics(font)
+        # 宽度随译文长度自适应：短译文（菜单项/按钮）只占一小块，方便放在英文旁边
+        max_width = max(140, min(int(target.width() * self._max_width_ratio), 1600))
+        natural = max((metrics.horizontalAdvance(line) for line in self._text.splitlines()), default=80)
+        natural += self._padding_x * 2 + 8
+        min_width = max(96, int(target.width() * 0.07))
+        width = max(min_width, min(max_width, natural))
         text_width = max(80, width - self._padding_x * 2)
         flags = int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
         bounds = metrics.boundingRect(QRect(0, 0, text_width, 10000), flags, self._text)
@@ -282,6 +363,7 @@ class SubtitleOverlay(QWidget):
             self._obstacles,
             mode=self._mode,
             bottom_margin=self._bottom_margin,
+            prefer_side=self._prefer_side,
         )
         self.setGeometry(geo)
         self.update()
@@ -315,3 +397,166 @@ class SubtitleOverlay(QWidget):
         painter.setPen(QPen(QColor(255, 255, 255)))
         painter.drawText(text_rect, flags, self._text)
         painter.end()
+
+
+class SubtitleOverlayManager:
+    """管理多个字幕覆盖层：每个文本块一个译文框，彼此避让且避开所有原文文字框。"""
+
+    def __init__(self) -> None:
+        self._overlays: list[SubtitleOverlay] = []
+        self._style = {
+            "mode": "bilingual",
+            "font_size": 0,
+            "bg_opacity": 78,
+            "bottom_margin": 0.06,
+            "max_width_ratio": 0.9,
+        }
+        self._target: QRect | None = None
+        self._items: list[dict] = []
+        self._obstacles: list[tuple[float, float, float, float]] = []
+        self._active: list[tuple[dict, SubtitleOverlay]] = []
+
+    # ------------------------------------------------------------------ 公共接口
+    def apply_style(
+        self,
+        *,
+        mode: str = "bilingual",
+        font_size: int = 0,
+        bg_opacity: int = 78,
+        bottom_margin: float = 0.06,
+        max_width_ratio: float = 0.9,
+    ) -> None:
+        self._style = {
+            "mode": mode if mode in {"bilingual", "replace"} else "bilingual",
+            "font_size": int(font_size),
+            "bg_opacity": int(bg_opacity),
+            "bottom_margin": float(bottom_margin),
+            "max_width_ratio": float(max_width_ratio),
+        }
+        for overlay in self._overlays:
+            overlay.apply_style(**self._style)
+        self._relayout()
+
+    def set_target_rect(self, rect: QRect | None) -> None:
+        if rect is None:
+            self._target = None
+            self.clear()
+            return
+        rect = QRect(rect)
+        if self._target != rect:
+            self._target = rect
+            self._relayout()
+
+    def set_scene(
+        self,
+        target: QRect | None,
+        items: list[dict] | None,
+        obstacles: list[tuple[float, float, float, float]] | None = None,
+    ) -> None:
+        """设置目标窗口（物理像素）以及当前要显示的所有译文块。
+
+        ``items`` 每项：``{"original", "translated", "source": (x1,y1,x2,y2) 比例, "kind"}``；
+        ``obstacles`` 为所有 OCR 文字框相对客户区的比例。
+        """
+        if target is None:
+            self._target = None
+            self.clear()
+            return
+        self._target = QRect(target)
+        self._items = [dict(item) for item in (items or []) if str(item.get("translated") or "").strip()]
+        self._obstacles = list(obstacles or [])
+        self._relayout()
+
+    def clear(self) -> None:
+        self._items = []
+        self._obstacles = []
+        self._active = []
+        for overlay in self._overlays:
+            overlay.clear_subtitle()
+
+    def close(self) -> None:
+        self.clear()
+        for overlay in self._overlays:
+            overlay.close()
+        self._overlays = []
+
+    def active_items(self) -> list[tuple[dict, SubtitleOverlay]]:
+        return list(self._active)
+
+    def visible_count(self) -> int:
+        return sum(1 for _, overlay in self._active if overlay.isVisible())
+
+    # ------------------------------------------------------------------ 内部布局
+    def _ensure_overlay(self, index: int) -> SubtitleOverlay:
+        while len(self._overlays) <= index:
+            overlay = SubtitleOverlay()
+            overlay.apply_style(**self._style)
+            self._overlays.append(overlay)
+        return self._overlays[index]
+
+    def _relayout(self) -> None:
+        if self._target is None or not self._items:
+            self._active = []
+            for overlay in self._overlays:
+                overlay.clear_subtitle()
+            return
+        target = self._target
+        target_logical = SubtitleOverlay._to_logical_rect(target)
+        left, top, width, height = target.x(), target.y(), target.width(), target.height()
+
+        obstacles: list[QRect] = []
+        for ratio in self._obstacles:
+            try:
+                x1, y1, x2, y2 = (float(v) for v in ratio)
+            except (TypeError, ValueError):
+                continue
+            rect = QRectF(
+                left + x1 * width,
+                top + y1 * height,
+                max(1.0, (x2 - x1) * width),
+                max(1.0, (y2 - y1) * height),
+            )
+            obstacles.append(SubtitleOverlay._to_logical_rect(rect))
+
+        indexed = list(enumerate(self._items))
+
+        def sort_key(pair: tuple[int, dict]):
+            idx, item = pair
+            src = item.get("source") or (0.0, 0.0, 0.0, 0.0)
+            try:
+                area = max(0.0, float(src[2]) - float(src[0])) * max(0.0, float(src[3]) - float(src[1]))
+            except (TypeError, ValueError, IndexError):
+                area = 0.0
+            return (0 if item.get("kind") == "dialogue" else 1, -area, idx)
+
+        ordered = [item for _, item in sorted(indexed, key=sort_key)]
+        placed: list[QRect] = []
+        active: list[tuple[dict, SubtitleOverlay]] = []
+        for index, item in enumerate(ordered):
+            overlay = self._ensure_overlay(index)
+            overlay.apply_style(**self._style)
+            overlay.set_logical_target(target_logical)
+            source_logical: QRect | None = None
+            src = item.get("source")
+            if src:
+                try:
+                    x1, y1, x2, y2 = (float(v) for v in src)
+                    source_rect = QRectF(
+                        left + x1 * width,
+                        top + y1 * height,
+                        max(1.0, (x2 - x1) * width),
+                        max(1.0, (y2 - y1) * height),
+                    )
+                    source_logical = SubtitleOverlay._to_logical_rect(source_rect)
+                except (TypeError, ValueError):
+                    source_logical = None
+            overlay.set_logical_source(source_logical)
+            overlay.set_logical_obstacles(obstacles + placed)
+            overlay.set_preferred_side(item.get("kind") == "menu")
+            overlay.set_subtitle(str(item.get("translated") or ""), str(item.get("original") or ""))
+            if overlay.isVisible():
+                placed.append(overlay.geometry())
+            active.append((item, overlay))
+        for overlay in self._overlays[len(ordered):]:
+            overlay.clear_subtitle()
+        self._active = active
