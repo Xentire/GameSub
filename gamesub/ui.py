@@ -1,0 +1,637 @@
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+import threading
+import time
+from ctypes import wintypes
+from dataclasses import replace
+
+from PySide6.QtCore import QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import version, windows
+from .config import AppConfig
+from .overlay import SubtitleOverlay
+from .pipeline import PipelineWorker
+from .theme import STYLESHEET
+from .translator import LANGUAGE_CHOICES, TranslationCache, TranslationService
+
+_logger = logging.getLogger("gamesub.ui")
+WM_HOTKEY = 0x0312
+SAMPLE_TEXT = "Hold the line! Reinforcements are on their way!"
+
+
+def _make_icon() -> QIcon:
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#2f6fd0"))
+    painter.drawRoundedRect(2, 2, 60, 60, 14, 14)
+    painter.setPen(QColor("#ffffff"))
+    font = QFont("Microsoft YaHei UI")
+    font.setBold(True)
+    font.setPixelSize(34)
+    painter.setFont(font)
+    painter.drawText(QRect(0, 0, 64, 64), Qt.AlignmentFlag.AlignCenter, "译")
+    painter.end()
+    return QIcon(pixmap)
+
+
+class MainWindow(QMainWindow):
+    test_finished = Signal(str)
+    models_fetched = Signal(list)
+    windows_refreshed = Signal(list)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(version.APP_TITLE)
+        self.setWindowIcon(_make_icon())
+        self.resize(580, 780)
+        self.setMinimumWidth(540)
+
+        self.config = AppConfig.load()
+        self.cache = TranslationCache()
+        self.overlay = SubtitleOverlay()
+        self.worker: PipelineWorker | None = None
+        self._running = False
+        self._active_config: AppConfig | None = None
+        self._last_translation = ""
+        self._hotkey_id = 0x4753  # "GS"
+        self._hotkey_registered = False
+        self._loading = False
+
+        self._build_ui()
+        self._register_signals()
+        self._load_config_to_ui()
+        self._install_hotkey()
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(120)
+
+    # ------------------------------------------------------------------ 界面搭建
+    def _build_ui(self) -> None:
+        central = QWidget()
+        central.setObjectName("central")
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(10)
+
+        title = QLabel("GameSub 游戏实时字幕")
+        title.setObjectName("titleLabel")
+        root.addWidget(title)
+        subtitle = QLabel("本地 OCR + 本地小模型翻译，覆盖在游戏画面底部 · F8 开关")
+        subtitle.setObjectName("subtitleLabel")
+        root.addWidget(subtitle)
+
+        # ---- 目标窗口与模型
+        target_group = QGroupBox("目标窗口与模型")
+        target_form = QFormLayout(target_group)
+        target_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        target_form.setHorizontalSpacing(10)
+        target_form.setVerticalSpacing(8)
+
+        window_row = QWidget()
+        window_layout = QHBoxLayout(window_row)
+        window_layout.setContentsMargins(0, 0, 0, 0)
+        window_layout.setSpacing(6)
+        self.window_combo = QComboBox()
+        self.window_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.refresh_windows_btn = QPushButton("刷新")
+        self.refresh_windows_btn.setFixedWidth(56)
+        window_layout.addWidget(self.window_combo, 1)
+        window_layout.addWidget(self.refresh_windows_btn)
+        target_form.addRow("目标窗口", window_row)
+
+        self.engine_combo = QComboBox()
+        self.engine_combo.addItem("Ollama 本地模型（推荐）", "ollama")
+        self.engine_combo.addItem("OpenAI 兼容接口", "openai")
+        target_form.addRow("翻译引擎", self.engine_combo)
+
+        self.url_label = QLabel("Ollama 地址")
+        self.url_edit = QLineEdit()
+        target_form.addRow(self.url_label, self.url_edit)
+
+        self.key_label = QLabel("API Key")
+        self.key_edit = QLineEdit()
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        target_form.addRow(self.key_label, self.key_edit)
+
+        model_row = QWidget()
+        model_layout = QHBoxLayout(model_row)
+        model_layout.setContentsMargins(0, 0, 0, 0)
+        model_layout.setSpacing(6)
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.models_btn = QPushButton("获取模型")
+        self.models_btn.setFixedWidth(76)
+        model_layout.addWidget(self.model_combo, 1)
+        model_layout.addWidget(self.models_btn)
+        target_form.addRow("模型", model_row)
+        root.addWidget(target_group)
+
+        # ---- 字幕与性能
+        perf_group = QGroupBox("字幕识别与性能")
+        perf_form = QFormLayout(perf_group)
+        perf_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        perf_form.setHorizontalSpacing(10)
+        perf_form.setVerticalSpacing(8)
+
+        lang_row = QWidget()
+        lang_layout = QHBoxLayout(lang_row)
+        lang_layout.setContentsMargins(0, 0, 0, 0)
+        lang_layout.setSpacing(6)
+        self.source_combo = QComboBox()
+        self.target_combo = QComboBox()
+        for code, name in LANGUAGE_CHOICES:
+            self.source_combo.addItem(f"{name}（{code}）", code)
+            self.target_combo.addItem(f"{name}（{code}）", code)
+        lang_layout.addWidget(QLabel("源"))
+        lang_layout.addWidget(self.source_combo, 1)
+        lang_layout.addWidget(QLabel("→"))
+        lang_layout.addWidget(self.target_combo, 1)
+        perf_form.addRow("语言", lang_row)
+
+        self.band_slider, self.band_label = self._slider_row(perf_form, "字幕区域", 8, 60, 32, "%")
+        self.interval_slider, self.interval_label = self._slider_row(perf_form, "扫描间隔", 120, 1000, 280, " ms", step=20)
+
+        self.gpu_combo = QComboBox()
+        self.gpu_combo.addItem("自动（占用约 1~2GB 显存）", -1)
+        self.gpu_combo.addItem("仅 CPU（不占显存，速度慢一些）", 0)
+        perf_form.addRow("推理设备", self.gpu_combo)
+
+        self.ctx_combo = QComboBox()
+        for value in (512, 1024, 2048):
+            self.ctx_combo.addItem(f"{value} tokens", value)
+        perf_form.addRow("上下文长度", self.ctx_combo)
+        root.addWidget(perf_group)
+
+        # ---- 字幕样式
+        style_group = QGroupBox("字幕样式")
+        style_form = QFormLayout(style_group)
+        style_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        style_form.setHorizontalSpacing(10)
+        style_form.setVerticalSpacing(8)
+        self.font_slider, self.font_label = self._slider_row(style_form, "字号", 0, 48, 0, "（0=自动）")
+        self.opacity_slider, self.opacity_label = self._slider_row(style_form, "背景不透明度", 0, 100, 78, "%")
+        self.margin_slider, self.margin_label = self._slider_row(style_form, "底部边距", 0, 25, 6, "%")
+        root.addWidget(style_group)
+
+        # ---- 操作按钮
+        button_row = QHBoxLayout()
+        self.start_btn = QPushButton("开始字幕 (F8)")
+        self.start_btn.setObjectName("startButton")
+        self.start_btn.setMinimumHeight(38)
+        self.test_btn = QPushButton("测试翻译")
+        self.test_btn.setMinimumHeight(38)
+        self.minimize_check = QCheckBox("启动后最小化到任务栏")
+        self.minimize_check.setChecked(True)
+        button_row.addWidget(self.start_btn, 1)
+        button_row.addWidget(self.test_btn)
+        root.addLayout(button_row)
+        root.addWidget(self.minimize_check)
+
+        # ---- 状态
+        self.status_label = QLabel("未开始")
+        self.status_label.setObjectName("statusLabel")
+        root.addWidget(self.status_label)
+        self.detail_label = QLabel("选择游戏窗口后点「开始字幕」，切到游戏按 F8 可随时开关。")
+        self.detail_label.setObjectName("detailLabel")
+        self.detail_label.setWordWrap(True)
+        root.addWidget(self.detail_label)
+        self.preview_label = QLabel("")
+        self.preview_label.setObjectName("previewLabel")
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setMinimumHeight(54)
+        root.addWidget(self.preview_label)
+        root.addStretch(1)
+
+    def _slider_row(self, form: QFormLayout, label: str, minimum: int, maximum: int, value: int, suffix: str, step: int = 1):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(minimum, maximum)
+        slider.setSingleStep(step)
+        slider.setPageStep(step * 5)
+        slider.setValue(value)
+        value_label = QLabel("")
+        value_label.setMinimumWidth(74)
+        value_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(slider, 1)
+        layout.addWidget(value_label)
+
+        def update_label(v: int) -> None:
+            if label == "字号":
+                value_label.setText("自动" if v <= 0 else f"{v} px")
+            elif label == "扫描间隔":
+                value_label.setText(f"{v} ms")
+            else:
+                value_label.setText(f"{v}{suffix}")
+
+        slider.valueChanged.connect(update_label)
+        update_label(value)
+        form.addRow(label, row)
+        return slider, value_label
+
+    # ------------------------------------------------------------------ 信号与配置
+    def _register_signals(self) -> None:
+        self.start_btn.clicked.connect(self._toggle)
+        self.test_btn.clicked.connect(self._test_translate)
+        self.refresh_windows_btn.clicked.connect(self.refresh_windows)
+        self.models_btn.clicked.connect(self._refresh_models)
+        self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
+        self.test_finished.connect(self._on_test_finished)
+        self.models_fetched.connect(self._on_models_fetched)
+        self.windows_refreshed.connect(self._on_windows_refreshed)
+        for slider in (self.band_slider, self.interval_slider, self.font_slider, self.opacity_slider, self.margin_slider):
+            slider.valueChanged.connect(self._on_style_changed)
+        self.gpu_combo.currentIndexChanged.connect(self._on_style_changed)
+        self.ctx_combo.currentIndexChanged.connect(self._on_style_changed)
+        self.source_combo.currentIndexChanged.connect(self._on_style_changed)
+        self.target_combo.currentIndexChanged.connect(self._on_style_changed)
+        self.model_combo.currentTextChanged.connect(self._on_style_changed)
+        self.url_edit.editingFinished.connect(self._on_style_changed)
+        self.key_edit.editingFinished.connect(self._on_style_changed)
+        self.window_combo.currentIndexChanged.connect(self._on_style_changed)
+
+    def _load_config_to_ui(self) -> None:
+        self._loading = True
+        try:
+            self._load_config_to_ui_inner()
+        finally:
+            self._loading = False
+
+    def _load_config_to_ui_inner(self) -> None:
+        cfg = self.config
+        self._set_combo_data(self.engine_combo, cfg.engine)
+        self._set_combo_data(self.source_combo, cfg.source_language)
+        self._set_combo_data(self.target_combo, cfg.target_language)
+        self._set_combo_data(self.gpu_combo, cfg.num_gpu if cfg.num_gpu in (-1, 0) else -1)
+        if self.ctx_combo.findData(cfg.num_ctx) < 0:
+            self.ctx_combo.addItem(f"{cfg.num_ctx} tokens", cfg.num_ctx)
+        self._set_combo_data(self.ctx_combo, cfg.num_ctx)
+        self.band_slider.setValue(int(round(cfg.band_ratio * 100)))
+        self.interval_slider.setValue(int(cfg.interval_ms))
+        self.font_slider.setValue(int(cfg.font_size))
+        self.opacity_slider.setValue(int(cfg.bg_opacity))
+        self.margin_slider.setValue(int(round(cfg.bottom_margin * 100)))
+        self.key_edit.setText(cfg.openai_api_key)
+        self.model_combo.addItem(cfg.model)
+        self.model_combo.setCurrentText(cfg.model)
+        self._sync_engine_fields()
+        self.overlay.apply_style(
+            font_size=cfg.font_size,
+            bg_opacity=cfg.bg_opacity,
+            bottom_margin=cfg.bottom_margin,
+            max_width_ratio=cfg.max_width_ratio,
+        )
+        self.refresh_windows()
+        self._update_detail("选择游戏窗口后点「开始字幕」，切到游戏按 F8 可随时开关。")
+
+    @staticmethod
+    def _set_combo_data(combo: QComboBox, value) -> None:
+        index = combo.findData(value)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+
+    def _sync_engine_fields(self) -> None:
+        engine = self.engine_combo.currentData()
+        if engine == "openai":
+            self.url_label.setText("Base URL")
+            self.url_edit.setText(self.config.openai_base_url)
+            self.key_label.setVisible(True)
+            self.key_edit.setVisible(True)
+        else:
+            self.url_label.setText("Ollama 地址")
+            self.url_edit.setText(self.config.ollama_url)
+            self.key_label.setVisible(False)
+            self.key_edit.setVisible(False)
+
+    def _on_engine_changed(self, *_args) -> None:
+        self._sync_engine_fields()
+        self._save_from_ui()
+
+    def _collect_config(self) -> AppConfig:
+        cfg = replace(self.config)
+        cfg.window_hwnd = int(self.window_combo.currentData() or 0)
+        cfg.window_title = self.window_combo.currentText().strip() if cfg.window_hwnd else ""
+        cfg.engine = str(self.engine_combo.currentData() or "ollama")
+        url = self.url_edit.text().strip()
+        if cfg.engine == "openai":
+            cfg.openai_base_url = url or cfg.openai_base_url
+        else:
+            cfg.ollama_url = url or cfg.ollama_url
+        cfg.openai_api_key = self.key_edit.text().strip() or "local"
+        cfg.model = self.model_combo.currentText().strip()
+        cfg.source_language = str(self.source_combo.currentData() or "en")
+        cfg.target_language = str(self.target_combo.currentData() or "zh-CN")
+        cfg.band_ratio = self.band_slider.value() / 100.0
+        cfg.interval_ms = int(self.interval_slider.value())
+        cfg.num_gpu = int(self.gpu_combo.currentData())
+        cfg.num_ctx = int(self.ctx_combo.currentData())
+        cfg.font_size = int(self.font_slider.value())
+        cfg.bg_opacity = int(self.opacity_slider.value())
+        cfg.bottom_margin = self.margin_slider.value() / 100.0
+        cfg.clamp()
+        return cfg
+
+    def _save_from_ui(self) -> None:
+        if getattr(self, "_loading", False):
+            return
+        self.config = self._collect_config()
+        self.config.save()
+
+    def _on_style_changed(self, *_args) -> None:
+        if getattr(self, "_loading", False):
+            return
+        cfg = self._collect_config()
+        self.overlay.apply_style(
+            font_size=cfg.font_size,
+            bg_opacity=cfg.bg_opacity,
+            bottom_margin=cfg.bottom_margin,
+            max_width_ratio=cfg.max_width_ratio,
+        )
+        self.config = cfg
+        self.config.save()
+
+    # ------------------------------------------------------------------ 窗口列表 / 模型列表
+    def refresh_windows(self) -> None:
+        own = {int(self.winId())} if self.winId() else set()
+        items = windows.list_windows(exclude_hwnds=own, exclude_pid=os.getpid())
+        self.windows_refreshed.emit(items)
+
+    def _on_windows_refreshed(self, items: list) -> None:
+        current = self.window_combo.currentData()
+        self.window_combo.blockSignals(True)
+        self.window_combo.clear()
+        self.window_combo.addItem("请选择目标窗口…", 0)
+        for info in items:
+            self.window_combo.addItem(f"{info.title}  [{info.width}×{info.height}]", info.hwnd)
+        target = current or self.config.window_hwnd
+        index = self.window_combo.findData(target)
+        if index >= 0:
+            self.window_combo.setCurrentIndex(index)
+        self.window_combo.blockSignals(False)
+
+    def _refresh_models(self) -> None:
+        cfg = self._collect_config()
+        self.models_btn.setEnabled(False)
+        self.models_btn.setText("获取中…")
+
+        def run() -> None:
+            try:
+                service = TranslationService(cfg)
+                models = service.list_models()
+            except Exception:  # noqa: BLE001
+                models = []
+            self.models_fetched.emit(models)
+
+        threading.Thread(target=run, daemon=True, name="gamesub-models").start()
+
+    def _on_models_fetched(self, models: list) -> None:
+        self.models_btn.setEnabled(True)
+        self.models_btn.setText("获取模型")
+        if not models:
+            self._update_detail("获取模型失败：请确认 Ollama 已启动（ollama serve）且地址正确。")
+            return
+        current = self.model_combo.currentText().strip()
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        self.model_combo.addItems(models)
+        if current and current in models:
+            self.model_combo.setCurrentText(current)
+        elif current:
+            self.model_combo.setCurrentText(current)
+        else:
+            self.model_combo.setCurrentText(models[0])
+        self.model_combo.blockSignals(False)
+        self._update_detail(f"发现 {len(models)} 个本地模型：{'、'.join(models[:6])}{' 等' if len(models) > 6 else ''}")
+
+    # ------------------------------------------------------------------ 热键
+    def _install_hotkey(self) -> None:
+        parsed = windows.parse_hotkey(self.config.hotkey)
+        if not parsed:
+            return
+        modifiers, vk = parsed
+        self._hotkey_registered = windows.register_hotkey(int(self.winId()), self._hotkey_id, modifiers, vk)
+        if not self._hotkey_registered:
+            _logger.warning("全局热键注册失败：%s", self.config.hotkey)
+
+    def nativeEvent(self, event_type, message):  # noqa: N802
+        if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == WM_HOTKEY and int(msg.wParam) == self._hotkey_id:
+                    self._toggle()
+                    return True, 0
+            except Exception:  # noqa: BLE001
+                pass
+        return super().nativeEvent(event_type, message)
+
+    # ------------------------------------------------------------------ 启动 / 停止
+    def _toggle(self) -> None:
+        if self._running:
+            self._stop()
+        else:
+            self._start()
+
+    def _set_controls_enabled(self, enabled: bool) -> None:
+        for widget in (
+            self.window_combo,
+            self.refresh_windows_btn,
+            self.engine_combo,
+            self.url_edit,
+            self.key_edit,
+            self.model_combo,
+            self.models_btn,
+            self.source_combo,
+            self.target_combo,
+            self.gpu_combo,
+            self.ctx_combo,
+            self.test_btn,
+        ):
+            widget.setEnabled(enabled)
+
+    def _start(self) -> None:
+        cfg = self._collect_config()
+        if not cfg.window_hwnd or not windows.is_window(cfg.window_hwnd):
+            QMessageBox.warning(self, "GameSub", "请先选择目标游戏窗口（游戏需使用无边框窗口 / 窗口化模式）。")
+            return
+        if not cfg.model:
+            QMessageBox.warning(self, "GameSub", "请填写或选择本地模型名称。")
+            return
+        self.config = cfg
+        self.config.save()
+        self._active_config = cfg
+        self._last_translation = ""
+        self.overlay.clear_subtitle()
+        self.overlay.apply_style(
+            font_size=cfg.font_size,
+            bg_opacity=cfg.bg_opacity,
+            bottom_margin=cfg.bottom_margin,
+            max_width_ratio=cfg.max_width_ratio,
+        )
+
+        worker = PipelineWorker(cfg, cache=self.cache)
+        worker.subtitle_ready.connect(self._on_subtitle_ready)
+        worker.subtitle_cleared.connect(self._on_subtitle_cleared)
+        worker.status_changed.connect(self._on_status_changed)
+        worker.error_occurred.connect(self._on_error)
+        worker.finished.connect(self._on_worker_finished)
+        self.worker = worker
+        self._running = True
+        self.start_btn.setText("停止字幕 (F8)")
+        self.start_btn.setProperty("running", True)
+        self.start_btn.style().unpolish(self.start_btn)
+        self.start_btn.style().polish(self.start_btn)
+        self._set_controls_enabled(False)
+        self.preview_label.setText("")
+        self._update_detail("正在启动…")
+        worker.start()
+        if self.minimize_check.isChecked():
+            QTimer.singleShot(300, self.showMinimized)
+
+    def _stop(self) -> None:
+        worker = self.worker
+        if worker is not None:
+            worker.stop()
+            if not worker.wait(4000):
+                _logger.warning("后台线程未在 4 秒内退出")
+        self._cleanup_worker_state()
+
+    def _cleanup_worker_state(self) -> None:
+        self.worker = None
+        self._running = False
+        self.overlay.clear_subtitle()
+        self.overlay.set_target_rect(None)
+        self.start_btn.setText("开始字幕 (F8)")
+        self.start_btn.setProperty("running", False)
+        self.start_btn.style().unpolish(self.start_btn)
+        self.start_btn.style().polish(self.start_btn)
+        self._set_controls_enabled(True)
+        self._set_status("已停止")
+        if self.isMinimized():
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def _on_worker_finished(self) -> None:
+        if self.worker is not None:
+            self._cleanup_worker_state()
+
+    # ------------------------------------------------------------------ 流水线回调
+    def _on_status_changed(self, text: str) -> None:
+        self._set_status(text)
+
+    def _on_subtitle_ready(self, original: str, translated: str, ocr_ms: float, trans_ms: float, cached: bool) -> None:
+        self._last_translation = translated
+        self.preview_label.setText(f"原文：{original}\n译文：{translated}")
+        self._set_status("运行中")
+        self._update_detail(
+            f"OCR {ocr_ms:.0f} ms · 翻译 {trans_ms:.0f} ms{'（缓存命中）' if cached else ''}"
+            f" · 模型 {self._active_config.model if self._active_config else ''}"
+        )
+
+    def _on_subtitle_cleared(self) -> None:
+        self._last_translation = ""
+        self.overlay.clear_subtitle()
+
+    def _on_error(self, message: str) -> None:
+        _logger.warning("流水线错误：%s", message)
+        self._set_status("出错")
+        self._update_detail(message)
+
+    # ------------------------------------------------------------------ 定时刷新覆盖层
+    def _tick(self) -> None:
+        if not self._running or self._active_config is None:
+            return
+        cfg = self._active_config
+        if not windows.is_window(cfg.window_hwnd):
+            return
+        foreground = windows.is_foreground(cfg.window_hwnd) and not windows.is_minimized(cfg.window_hwnd)
+        rect = windows.get_client_rect(cfg.window_hwnd)
+        if foreground and rect and self._last_translation:
+            qrect = QRect(*rect)
+            self.overlay.set_target_rect(qrect)
+            if self.overlay.current_text() != self._last_translation:
+                self.overlay.set_subtitle(self._last_translation)
+            if not self.overlay.isVisible():
+                self.overlay.show()
+                self.overlay.raise_()
+        else:
+            self.overlay.set_target_rect(None)
+
+    # ------------------------------------------------------------------ 测试翻译
+    def _test_translate(self) -> None:
+        cfg = self._collect_config()
+        if not cfg.model:
+            QMessageBox.warning(self, "GameSub", "请先填写模型名称。")
+            return
+        self.test_btn.setEnabled(False)
+        self.test_btn.setText("测试中…")
+        self._update_detail("正在加载模型并测试翻译（首次加载可能需要几秒）…")
+
+        def run() -> None:
+            try:
+                service = TranslationService(cfg)
+                started = time.perf_counter()
+                service.warmup()
+                warm_s = time.perf_counter() - started
+                started = time.perf_counter()
+                output = service.translator.translate(SAMPLE_TEXT)
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                message = (
+                    f"测试成功：{SAMPLE_TEXT} → {output}\n"
+                    f"模型首次加载 {warm_s:.1f}s · 单句翻译 {elapsed_ms:.0f} ms · 模型 {cfg.model}"
+                )
+            except Exception as exc:  # noqa: BLE001
+                message = f"测试失败：{exc}"
+            self.test_finished.emit(message)
+
+        threading.Thread(target=run, daemon=True, name="gamesub-test").start()
+
+    def _on_test_finished(self, message: str) -> None:
+        self.test_btn.setEnabled(True)
+        self.test_btn.setText("测试翻译")
+        self._update_detail(message)
+
+    # ------------------------------------------------------------------ 状态显示
+    def _set_status(self, text: str) -> None:
+        self.status_label.setText(text)
+
+    def _update_detail(self, text: str) -> None:
+        self.detail_label.setText(text)
+
+    # ------------------------------------------------------------------ 退出清理
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self.worker is not None:
+            self.worker.stop()
+            self.worker.wait(3000)
+        if self._hotkey_registered:
+            windows.unregister_hotkey(self._hotkey_id)
+        self._save_from_ui()
+        self.overlay.close()
+        super().closeEvent(event)

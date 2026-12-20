@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+
+_logger = logging.getLogger("gamesub.config")
+
+
+def project_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def config_path() -> Path:
+    return project_root() / "config.json"
+
+
+def log_dir() -> Path:
+    return project_root() / "logs"
+
+
+@dataclass
+class AppConfig:
+    # 目标窗口
+    window_hwnd: int = 0
+    window_title: str = ""
+
+    # 翻译引擎
+    engine: str = "ollama"  # ollama | openai
+    ollama_url: str = "http://127.0.0.1:11434"
+    model: str = "qwen2.5:1.5b"
+    openai_base_url: str = "http://127.0.0.1:11434/v1"
+    openai_api_key: str = "ollama"
+    source_language: str = "en"
+    target_language: str = "zh-CN"
+
+    # 本地模型推理参数
+    num_ctx: int = 1024
+    num_gpu: int = -1  # -1 自动；0 纯 CPU（给游戏腾显存）
+    keep_alive: str = "10m"
+    timeout_s: float = 90.0
+
+    # 采帧 / OCR
+    band_ratio: float = 0.32  # 只 OCR 窗口底部这一比例的区域
+    interval_ms: int = 280  # 采帧 + OCR 循环间隔
+    ocr_min_score: float = 0.5
+    clear_after_s: float = 2.2  # 多久没识别到字幕就清空覆盖层
+    similarity: float = 0.86  # 字幕相似度阈值，高于此值视为同一句
+    ocr_threads: int = 4
+
+    # 字幕样式
+    font_size: int = 0  # 0 = 按窗口高度自动
+    bg_opacity: int = 92  # 0-100（默认接近不透明，遮住原文字幕避免重影）
+    bottom_margin: float = 0.06  # 距窗口底部比例
+    max_width_ratio: float = 0.9
+
+    # 热键
+    hotkey: str = "F8"
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "AppConfig":
+        target = path or config_path()
+        cfg = cls()
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return cfg
+        except (OSError, ValueError):
+            _logger.warning("配置文件读取失败，使用默认配置：%s", target, exc_info=True)
+            return cfg
+        if not isinstance(raw, dict):
+            return cfg
+        valid = {f.name for f in fields(cls)}
+        for key, value in raw.items():
+            if key not in valid:
+                continue
+            current = getattr(cfg, key)
+            try:
+                if isinstance(current, bool):
+                    setattr(cfg, key, bool(value))
+                elif isinstance(current, int):
+                    setattr(cfg, key, int(value))
+                elif isinstance(current, float):
+                    setattr(cfg, key, float(value))
+                else:
+                    setattr(cfg, key, str(value))
+            except (TypeError, ValueError):
+                _logger.warning("配置项 %s 值非法，忽略：%r", key, value)
+        cfg.clamp()
+        return cfg
+
+    def save(self, path: Path | None = None) -> None:
+        target = path or config_path()
+        self.clamp()
+        try:
+            target.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            _logger.exception("写入配置文件失败：%s", target)
+
+    def clamp(self) -> None:
+        self.band_ratio = min(0.9, max(0.08, float(self.band_ratio)))
+        self.interval_ms = min(2000, max(80, int(self.interval_ms)))
+        self.ocr_min_score = min(0.95, max(0.1, float(self.ocr_min_score)))
+        self.clear_after_s = min(10.0, max(0.4, float(self.clear_after_s)))
+        self.similarity = min(0.99, max(0.5, float(self.similarity)))
+        self.font_size = min(96, max(0, int(self.font_size)))
+        self.bg_opacity = min(100, max(0, int(self.bg_opacity)))
+        self.bottom_margin = min(0.4, max(0.0, float(self.bottom_margin)))
+        self.max_width_ratio = min(0.98, max(0.3, float(self.max_width_ratio)))
+        self.num_ctx = min(32768, max(256, int(self.num_ctx)))
+        self.num_gpu = max(-1, int(self.num_gpu))
+        self.timeout_s = min(600.0, max(5.0, float(self.timeout_s)))
+        self.ocr_threads = min(32, max(1, int(self.ocr_threads)))
+        if self.engine not in {"ollama", "openai"}:
+            self.engine = "ollama"

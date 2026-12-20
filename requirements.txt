@@ -1,0 +1,6 @@
+PySide6-Essentials>=6.9
+numpy>=2.0
+opencv-python>=4.10
+requests>=2.32
+rapidocr-onnxruntime>=1.4
+windows-capture>=2.0
