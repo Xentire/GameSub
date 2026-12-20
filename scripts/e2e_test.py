@@ -86,6 +86,22 @@ class FakeGameWindow(QWidget):
         p.setBrush(QColor(230, 190, 80))
         p.drawEllipse(int(w * 0.84), int(h * 0.10), 46, 46)
 
+        # 模拟游戏 HUD 英文提示（位于字幕上方，用于验证中文译文不会遮住其他英文文本）
+        hud_font = QFont("Segoe UI")
+        hud_font.setBold(True)
+        hud_font.setPixelSize(26)
+        p.setFont(hud_font)
+        hud_metrics = QFontMetrics(hud_font)
+        hud_text = "Press E to interact"
+        hud_w = hud_metrics.horizontalAdvance(hud_text)
+        hud_x = (w - hud_w) // 2
+        hud_baseline = int(h * 0.755)
+        p.setPen(QPen(QColor(0, 0, 0, 255)))
+        for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+            p.drawText(hud_x + dx, hud_baseline + dy, hud_text)
+        p.setPen(QPen(QColor(255, 226, 140)))
+        p.drawText(hud_x, hud_baseline, hud_text)
+
         # 底部字幕：白字黑边
         font = QFont("Segoe UI")
         font.setBold(True)
@@ -169,7 +185,7 @@ def run_direct(app: QApplication, win: FakeGameWindow, cfg: AppConfig, backend: 
     from gamesub.capture import PrintWindowCapture, WGCCapture
     from gamesub.ocr import OcrService
     from gamesub.overlay import SubtitleOverlay
-    from gamesub.subtitle import extract_subtitle
+    from gamesub.subtitle import extract_subtitle_with_box, ocr_boxes
     from gamesub.translator import TranslationService
 
     print(f"\n=== 阶段一：直接抓帧 / OCR / 翻译（backend={backend}） ===")
@@ -219,6 +235,7 @@ def run_direct(app: QApplication, win: FakeGameWindow, cfg: AppConfig, backend: 
 
         overlay = SubtitleOverlay()
         overlay.apply_style(
+            mode=cfg.subtitle_mode,
             font_size=cfg.font_size,
             bg_opacity=cfg.bg_opacity,
             bottom_margin=cfg.bottom_margin,
@@ -229,7 +246,16 @@ def run_direct(app: QApplication, win: FakeGameWindow, cfg: AppConfig, backend: 
         print(f"{'#':>2}  {'OCR 原文':<52} {'译文':<30} {'OCR':>6} {'翻译':>7} 结果")
         print(f"{'-' * 100}")
 
+        def overlap_area(a: QRect, b: QRect) -> int:
+            inter = a.intersected(b)
+            if inter.width() <= 0 or inter.height() <= 0:
+                return 0
+            return inter.width() * inter.height()
+
         last_translation = ""
+        last_geo: QRect | None = None
+        last_obstacles_logical: list[QRect] = []
+        last_source_logical: QRect | None = None
         for index, line in enumerate(LINES, start=1):
             win.set_line(line)
             pump(app, 0.55)  # 让窗口重绘并等 WGC 送来新帧
@@ -240,7 +266,8 @@ def run_direct(app: QApplication, win: FakeGameWindow, cfg: AppConfig, backend: 
                 ok = False
                 continue
 
-            height = frame.shape[0]
+            frame_h, frame_w = frame.shape[:2]
+            height = frame_h
             top = max(0, int(height * (1.0 - cfg.band_ratio)))
             band = frame[top:, :]
 
@@ -251,7 +278,7 @@ def run_direct(app: QApplication, win: FakeGameWindow, cfg: AppConfig, backend: 
                 ok = False
                 continue
 
-            ocr_text = extract_subtitle(
+            ocr_text, bbox = extract_subtitle_with_box(
                 items,
                 min_score=cfg.ocr_min_score,
                 source_language=cfg.source_language,
@@ -271,28 +298,71 @@ def run_direct(app: QApplication, win: FakeGameWindow, cfg: AppConfig, backend: 
                     trans_error = str(exc)
             trans_pass = bool(translated) and has_cjk(translated)
 
-            passed = ocr_pass and trans_pass
+            # 帧坐标 → 屏幕物理坐标（按客户区比例映射，与 pipeline 一致）
+            def frame_box_to_screen(x1: float, y1: float, x2: float, y2: float) -> QRectF:
+                left, top0, cw, ch = rect
+                return QRectF(
+                    left + (x1 / frame_w) * cw,
+                    top0 + (y1 / frame_h) * ch,
+                    max(1.0, ((x2 - x1) / frame_w) * cw),
+                    max(1.0, ((y2 - y1) / frame_h) * ch),
+                )
+
+            source_screen = (
+                frame_box_to_screen(bbox[0], top + bbox[1], bbox[2], top + bbox[3])
+                if bbox is not None and rect
+                else None
+            )
+            obstacle_screens = (
+                [frame_box_to_screen(x1, top + y1, x2, top + y2) for x1, y1, x2, y2 in ocr_boxes(items)]
+                if rect
+                else []
+            )
+
+            layout_pass = True
+            if translated and rect is not None:
+                overlay.set_target_rect(QRect(*rect))
+                overlay.set_source_rect(source_screen)
+                overlay.set_obstacles(obstacle_screens)
+                overlay.set_subtitle(translated)
+                pump(app, 0.15)
+                geo = overlay.geometry()
+                obs_logical = [SubtitleOverlay._to_logical_rect(r) for r in obstacle_screens]
+                src_logical = SubtitleOverlay._to_logical_rect(source_screen) if source_screen is not None else None
+                overlap = sum(overlap_area(geo, ob) for ob in obs_logical)
+                layout_pass = overlap == 0 and (src_logical is None or not geo.intersects(src_logical))
+                last_translation = translated
+                last_geo, last_obstacles_logical, last_source_logical = geo, obs_logical, src_logical
+                if not layout_pass:
+                    print(f"    [WARN] 覆盖层与文字框重叠 {overlap} px²，geometry={geo.getRect()}")
+
+            passed = ocr_pass and trans_pass and layout_pass
             ok = ok and passed
             status = "PASS" if passed else "FAIL"
             if not ocr_pass:
                 status += f"(OCR相似度{match:.2f})"
             if not trans_pass:
                 status += "(译文无效)" if not trans_error else f"(翻译失败:{trans_error[:40]})"
+            if not layout_pass:
+                status += "(遮挡文字)"
             print(
                 f"{index:>2}  {ocr_text[:50]:<52} {translated[:28]:<30} "
                 f"{ocr_ms:>5.0f}ms {trans_ms:>6.0f}ms {status}"
             )
 
-            if translated:
-                last_translation = translated
-                overlay.set_target_rect(QRect(*rect) if rect else None)
-                overlay.set_subtitle(translated)
-                pump(app, 0.25)
-
         # 3) Overlay 显示检查 + 截图
         if last_translation and overlay.isVisible():
             geo = overlay.geometry()
-            print(f"\nOverlay 可见：geometry=({geo.x()},{geo.y()},{geo.width()}x{geo.height()}) 文本={overlay.current_text()!r}")
+            print(
+                f"\nOverlay 可见：geometry=({geo.x()},{geo.y()},{geo.width()}x{geo.height()}) "
+                f"文本={overlay.current_text()!r} 避让文字框={len(last_obstacles_logical)} 个"
+            )
+            if last_source_logical is not None:
+                print(
+                    f"原文字幕框=({last_source_logical.x()},{last_source_logical.y()},"
+                    f"{last_source_logical.width()}x{last_source_logical.height()}) "
+                    f"覆盖层在其上方={'是' if geo.bottom() < last_source_logical.top() else '否'}"
+                )
             shot_dir = log_dir()
             shot_dir.mkdir(parents=True, exist_ok=True)
             shot_path = shot_dir / f"e2e_overlay_{backend}.png"
@@ -327,21 +397,24 @@ def run_pipeline(app: QApplication, win: FakeGameWindow, cfg: AppConfig, seconds
         print("[WARN] 合成窗口未能切到前台，流水线会因前台判断而空转，请保持该窗口在最前面重试")
 
     worker = PipelineWorker(cfg, cache=TranslationCache())
-    ready: list[tuple[str, str, float, float, bool]] = []
+    ready: list[tuple[str, str, float, float, bool, object]] = []
     errors: list[str] = []
     statuses: list[str] = []
     cleared = [0]
 
     overlay = SubtitleOverlay()
     overlay.apply_style(
+        mode=cfg.subtitle_mode,
         font_size=cfg.font_size,
         bg_opacity=cfg.bg_opacity,
         bottom_margin=cfg.bottom_margin,
         max_width_ratio=cfg.max_width_ratio,
     )
+    last_layout: list[dict | None] = [None]
 
-    def on_ready(original: str, translated: str, ocr_ms: float, trans_ms: float, cached: bool) -> None:
-        ready.append((original, translated, ocr_ms, trans_ms, cached))
+    def on_ready(original: str, translated: str, ocr_ms: float, trans_ms: float, cached: bool, layout=None) -> None:
+        ready.append((original, translated, ocr_ms, trans_ms, cached, layout))
+        last_layout[0] = layout if isinstance(layout, dict) else None
         overlay.set_subtitle(translated)
 
     worker.subtitle_ready.connect(on_ready)
@@ -359,6 +432,34 @@ def run_pipeline(app: QApplication, win: FakeGameWindow, cfg: AppConfig, seconds
             rect = windows.get_client_rect(cfg.window_hwnd)
             if rect:
                 overlay.set_target_rect(QRect(*rect))
+                layout = last_layout[0]
+                if layout:
+                    left, top, width, height = rect
+                    source = layout.get("subtitle")
+                    if source:
+                        x1, y1, x2, y2 = source
+                        overlay.set_source_rect(
+                            QRectF(
+                                left + x1 * width,
+                                top + y1 * height,
+                                max(1.0, (x2 - x1) * width),
+                                max(1.0, (y2 - y1) * height),
+                            )
+                        )
+                    else:
+                        overlay.set_source_rect(None)
+                    obstacles = []
+                    for item in layout.get("obstacles") or []:
+                        ox1, oy1, ox2, oy2 = item
+                        obstacles.append(
+                            QRectF(
+                                left + ox1 * width,
+                                top + oy1 * height,
+                                max(1.0, (ox2 - ox1) * width),
+                                max(1.0, (oy2 - oy1) * height),
+                            )
+                        )
+                    overlay.set_obstacles(obstacles)
                 if not overlay.isVisible():
                     overlay.show()
                     overlay.raise_()
@@ -388,9 +489,31 @@ def run_pipeline(app: QApplication, win: FakeGameWindow, cfg: AppConfig, seconds
     pump(app, 0.25)
     overlay_visible = overlay.isVisible()
     overlay_text = overlay.current_text()
+    overlay_geo = overlay.geometry()
+    layout_ok = True
+    obstacle_count = 0
+    overlap = 0
+    last = last_layout[0]
+    if overlay_visible and last:
+        rect = windows.get_client_rect(cfg.window_hwnd)
+        if rect:
+            left, top, width, height = rect
+            for ox1, oy1, ox2, oy2 in last.get("obstacles") or []:
+                ob = QRectF(
+                    left + ox1 * width,
+                    top + oy1 * height,
+                    max(1.0, (ox2 - ox1) * width),
+                    max(1.0, (oy2 - oy1) * height),
+                )
+                ob_logical = SubtitleOverlay._to_logical_rect(ob)
+                inter = overlay_geo.intersected(ob_logical)
+                if inter.width() > 0 and inter.height() > 0:
+                    overlap += inter.width() * inter.height()
+                obstacle_count += 1
+            layout_ok = overlap == 0
     shot_dir = log_dir()
     shot_dir.mkdir(parents=True, exist_ok=True)
-    shot_path = shot_dir / "e2e_pipeline.png"
+    shot_path = log_dir() / "e2e_pipeline.png"
     if overlay_visible:
         app.primaryScreen().grabWindow(0).save(str(shot_path))
 
@@ -404,12 +527,17 @@ def run_pipeline(app: QApplication, win: FakeGameWindow, cfg: AppConfig, seconds
 
     print(f"状态流转：{' → '.join(statuses) if statuses else '（无）'}")
     print(f"subtitle_ready 次数：{len(ready)}  清空次数：{cleared[0]}  错误：{errors if errors else '无'}")
-    for i, (original, translated, ocr_ms, trans_ms, cached) in enumerate(ready, start=1):
+    for i, (original, translated, ocr_ms, trans_ms, cached, _layout) in enumerate(ready, start=1):
         print(
             f"  {i}. 原文={original!r} → 译文={translated!r} "
             f"（OCR {ocr_ms:.0f}ms · 翻译 {trans_ms:.0f}ms{' · 缓存' if cached else ''}）"
         )
-    print(f"Overlay 可见={overlay_visible} 当前文本={overlay_text!r} 截图={shot_path if overlay_visible else '无'}")
+    print(
+        f"Overlay 可见={overlay_visible} 当前文本={overlay_text!r} "
+        f"geometry=({overlay_geo.x()},{overlay_geo.y()},{overlay_geo.width()}x{overlay_geo.height()}) "
+        f"避让文字框={obstacle_count} 个 重叠面积={overlap}px²"
+    )
+    print(f"截图={shot_path if overlay_visible else '无'}")
 
     ok = True
     if errors:
@@ -418,11 +546,14 @@ def run_pipeline(app: QApplication, win: FakeGameWindow, cfg: AppConfig, seconds
     if len(ready) < 2:
         print("[FAIL] subtitle_ready 次数不足（至少应有 2 句）")
         ok = False
-    if any(not has_cjk(t) for _, t, _, _, _ in ready):
+    if any(not has_cjk(t) for _, t, _, _, _, _ in ready):
         print("[FAIL] 存在不含中文的译文")
         ok = False
     if not overlay_visible or not overlay_text:
         print("[FAIL] Overlay 未显示或文本为空")
+        ok = False
+    if not layout_ok:
+        print(f"[FAIL] 覆盖层遮挡了 OCR 文字框（重叠 {overlap}px²）")
         ok = False
     return ok
 

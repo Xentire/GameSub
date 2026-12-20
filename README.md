@@ -4,6 +4,8 @@
 
 ![效果预览](docs/screenshot.png)
 
+- **中英双字**：保留游戏原版英文字幕，中文译文以半透明底条显示在原字幕附近（默认正上方），不覆盖原文
+- **自动避让**：每帧 OCR 会拿到字幕区域内所有文字框，中文译文位置会避开原字幕以及 HUD/按键提示等其他英文文本
 - 纯屏幕捕获 + 置顶覆盖层，不注入游戏、不读内存、不改游戏文件
 - 本地 OCR（RapidOCR / PP-OCR，ONNX Runtime CPU）+ 本地小模型（Ollama，默认 `qwen2.5:1.5b`，约 1.4GB 显存）
 - 适配 8GB 显存笔记本边玩 3A 边用：模型只占 1~2GB 显存，可切换纯 CPU 推理（`num_gpu=0`）
@@ -64,6 +66,8 @@ python -m venv .venv
 .\.venv\Scripts\python.exe scripts\e2e_test.py --model qwen2.5:3b --pipeline-seconds 16
 ```
 
+端到端自测会额外校验双语布局：覆盖层不得与原文字幕、HUD 等任何 OCR 文字框重叠。
+
 本机（2560×1440，`qwen2.5:1.5b`，GPU）实测：
 
 | 环节 | 耗时 |
@@ -82,16 +86,17 @@ python -m venv .venv
 
 | 配置 | 说明 | 默认 |
 | --- | --- | --- |
+| `subtitle_mode` | `bilingual` 双语（保留原文，中文显示在旁边）；`replace` 仅中文盖住原字幕 | `bilingual` |
 | `engine` | `ollama`（原生接口）或 `openai`（OpenAI 兼容接口） | `ollama` |
 | `model` | Ollama 模型名 | `qwen2.5:1.5b` |
 | `source_language` / `target_language` | 源 / 目标语言 | `en` / `zh-CN` |
-| `band_ratio` | 只 OCR 窗口底部多少比例的区域 | `0.32` |
+| `band_ratio` | 只 OCR 窗口底部多少比例的区域（也是避让文字的检测范围） | `0.32` |
 | `interval_ms` | 采帧 + OCR 间隔 | `280` |
 | `num_ctx` | 模型上下文长度（越小越省显存） | `1024` |
 | `num_gpu` | `-1` 自动；`0` 纯 CPU（给游戏腾显存） | `-1` |
 | `font_size` | 字幕字号，`0` = 按窗口高度自动 | `0` |
-| `bg_opacity` | 字幕背景不透明度 0~100（调低可看到原文，调高遮住原文） | `92` |
-| `bottom_margin` | 字幕距窗口底部比例 | `0.06` |
+| `bg_opacity` | 字幕背景不透明度 0~100 | `78` |
+| `bottom_margin` | `replace` 模式距窗口底部比例 / 双语模式无定位时的兜底 | `0.06` |
 
 ## 项目结构
 
@@ -104,22 +109,24 @@ GameSub/
 │   ├── windows.py          Win32：窗口枚举、客户区坐标、前台判断、全局热键
 │   ├── capture.py          抓帧：Windows Graphics Capture + PrintWindow 兜底
 │   ├── ocr.py              RapidOCR（PP-OCR ONNX）封装
-│   ├── subtitle.py         字幕行提取、噪声过滤、相似度判断
+│   ├── subtitle.py         字幕行提取、文本块划分、外接框定位、噪声过滤、相似度判断
 │   ├── translator.py       Ollama / OpenAI 兼容翻译器 + LRU 缓存
-│   ├── pipeline.py         后台线程：抓帧 → OCR → 翻译 → 信号
-│   ├── overlay.py          置顶、鼠标穿透的字幕覆盖层
+│   ├── pipeline.py         后台线程：抓帧 → OCR → 翻译 → 信号（含原文字幕框与避让框）
+│   ├── overlay.py          置顶、鼠标穿透的字幕覆盖层 + 双语避让布局
 │   ├── ui.py               主界面
 │   └── theme.py            界面样式
 ├── scripts/
 │   ├── bench_model.py      翻译模型延迟/质量基准
 │   └── e2e_test.py         端到端自测（合成字幕窗口 → 抓帧 → OCR → 翻译 → Overlay）
 ├── docs/screenshot.png     效果预览
-└── tests/                  单元测试
+└── tests/                  单元测试（字幕清洗、翻译器、双语布局避让）
 ```
 
 ## 已知限制
 
 - **独占全屏游戏**：Windows Graphics Capture 抓不到、置顶窗口也盖不上去，请把游戏改成「无边框窗口 / 窗口化全屏」。
+- **避让范围**：双语模式只避让「字幕区域」（`band_ratio`，默认窗口底部 32%）内 OCR 识别到的文字框；如果画面上的其他英文在更上方，请把界面里的「字幕区域」调大。字幕区域内若实在没有空位，覆盖层会选遮挡面积最小的位置。
+- **多块文字**：相距较远的文字（如 HUD 与字幕）会分成独立文本块，默认只翻译最靠下的一块（字幕），其余文字块作为避让障碍物。
 - **窗口模式抓帧**：WGC 抓到的是包含标题栏的整个窗口（比客户区高约 30px），底部字幕区仍按比例取底部，不影响识别；Overlay 按客户区定位。
 - **高 DPI**：程序已按屏幕缩放把 Win32 物理像素换算成 Qt 逻辑像素；多显示器混合缩放（如 150% + 100%）时跨屏窗口可能有少量偏差。
 - **反作弊**：本工具不注入、不读内存，但部分带反作弊的竞技游戏可能把置顶覆盖层视为可疑，请自行评估。

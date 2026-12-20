@@ -8,7 +8,7 @@ import time
 from ctypes import wintypes
 from dataclasses import replace
 
-from PySide6.QtCore import QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -75,6 +75,7 @@ class MainWindow(QMainWindow):
         self._running = False
         self._active_config: AppConfig | None = None
         self._last_translation = ""
+        self._last_layout: dict | None = None
         self._hotkey_id = 0x4753  # "GS"
         self._hotkey_registered = False
         self._loading = False
@@ -193,6 +194,10 @@ class MainWindow(QMainWindow):
         style_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         style_form.setHorizontalSpacing(10)
         style_form.setVerticalSpacing(8)
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("双语：保留英文原文，中文显示在旁边", "bilingual")
+        self.mode_combo.addItem("覆盖：仅中文盖住原字幕", "replace")
+        style_form.addRow("字幕模式", self.mode_combo)
         self.font_slider, self.font_label = self._slider_row(style_form, "字号", 0, 48, 0, "（0=自动）")
         self.opacity_slider, self.opacity_label = self._slider_row(style_form, "背景不透明度", 0, 100, 78, "%")
         self.margin_slider, self.margin_label = self._slider_row(style_form, "底部边距", 0, 25, 6, "%")
@@ -263,6 +268,7 @@ class MainWindow(QMainWindow):
         self.refresh_windows_btn.clicked.connect(self.refresh_windows)
         self.models_btn.clicked.connect(self._refresh_models)
         self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
+        self.mode_combo.currentIndexChanged.connect(self._on_style_changed)
         self.test_finished.connect(self._on_test_finished)
         self.models_fetched.connect(self._on_models_fetched)
         self.windows_refreshed.connect(self._on_windows_refreshed)
@@ -287,6 +293,7 @@ class MainWindow(QMainWindow):
     def _load_config_to_ui_inner(self) -> None:
         cfg = self.config
         self._set_combo_data(self.engine_combo, cfg.engine)
+        self._set_combo_data(self.mode_combo, cfg.subtitle_mode)
         self._set_combo_data(self.source_combo, cfg.source_language)
         self._set_combo_data(self.target_combo, cfg.target_language)
         self._set_combo_data(self.gpu_combo, cfg.num_gpu if cfg.num_gpu in (-1, 0) else -1)
@@ -303,6 +310,7 @@ class MainWindow(QMainWindow):
         self.model_combo.setCurrentText(cfg.model)
         self._sync_engine_fields()
         self.overlay.apply_style(
+            mode=cfg.subtitle_mode,
             font_size=cfg.font_size,
             bg_opacity=cfg.bg_opacity,
             bottom_margin=cfg.bottom_margin,
@@ -339,6 +347,7 @@ class MainWindow(QMainWindow):
         cfg.window_hwnd = int(self.window_combo.currentData() or 0)
         cfg.window_title = self.window_combo.currentText().strip() if cfg.window_hwnd else ""
         cfg.engine = str(self.engine_combo.currentData() or "ollama")
+        cfg.subtitle_mode = str(self.mode_combo.currentData() or "bilingual")
         url = self.url_edit.text().strip()
         if cfg.engine == "openai":
             cfg.openai_base_url = url or cfg.openai_base_url
@@ -369,6 +378,7 @@ class MainWindow(QMainWindow):
             return
         cfg = self._collect_config()
         self.overlay.apply_style(
+            mode=cfg.subtitle_mode,
             font_size=cfg.font_size,
             bg_opacity=cfg.bg_opacity,
             bottom_margin=cfg.bottom_margin,
@@ -463,6 +473,7 @@ class MainWindow(QMainWindow):
             self.window_combo,
             self.refresh_windows_btn,
             self.engine_combo,
+            self.mode_combo,
             self.url_edit,
             self.key_edit,
             self.model_combo,
@@ -487,8 +498,10 @@ class MainWindow(QMainWindow):
         self.config.save()
         self._active_config = cfg
         self._last_translation = ""
+        self._last_layout: dict | None = None
         self.overlay.clear_subtitle()
         self.overlay.apply_style(
+            mode=cfg.subtitle_mode,
             font_size=cfg.font_size,
             bg_opacity=cfg.bg_opacity,
             bottom_margin=cfg.bottom_margin,
@@ -546,8 +559,17 @@ class MainWindow(QMainWindow):
     def _on_status_changed(self, text: str) -> None:
         self._set_status(text)
 
-    def _on_subtitle_ready(self, original: str, translated: str, ocr_ms: float, trans_ms: float, cached: bool) -> None:
+    def _on_subtitle_ready(
+        self,
+        original: str,
+        translated: str,
+        ocr_ms: float,
+        trans_ms: float,
+        cached: bool,
+        layout: dict | None = None,
+    ) -> None:
         self._last_translation = translated
+        self._last_layout = layout if isinstance(layout, dict) else None
         self.preview_label.setText(f"原文：{original}\n译文：{translated}")
         self._set_status("运行中")
         self._update_detail(
@@ -557,6 +579,7 @@ class MainWindow(QMainWindow):
 
     def _on_subtitle_cleared(self) -> None:
         self._last_translation = ""
+        self._last_layout = None
         self.overlay.clear_subtitle()
 
     def _on_error(self, message: str) -> None:
@@ -576,6 +599,36 @@ class MainWindow(QMainWindow):
         if foreground and rect and self._last_translation:
             qrect = QRect(*rect)
             self.overlay.set_target_rect(qrect)
+            if cfg.subtitle_mode == "bilingual" and self._last_layout:
+                left, top, width, height = rect
+                source = self._last_layout.get("subtitle")
+                if source:
+                    x1, y1, x2, y2 = source
+                    self.overlay.set_source_rect(
+                        QRectF(
+                            left + x1 * width,
+                            top + y1 * height,
+                            max(1.0, (x2 - x1) * width),
+                            max(1.0, (y2 - y1) * height),
+                        )
+                    )
+                else:
+                    self.overlay.set_source_rect(None)
+                obstacles = []
+                for item in self._last_layout.get("obstacles") or []:
+                    ox1, oy1, ox2, oy2 = item
+                    obstacles.append(
+                        QRectF(
+                            left + ox1 * width,
+                            top + oy1 * height,
+                            max(1.0, (ox2 - ox1) * width),
+                            max(1.0, (oy2 - oy1) * height),
+                        )
+                    )
+                self.overlay.set_obstacles(obstacles)
+            else:
+                self.overlay.set_source_rect(None)
+                self.overlay.set_obstacles([])
             if self.overlay.current_text() != self._last_translation:
                 self.overlay.set_subtitle(self._last_translation)
             if not self.overlay.isVisible():

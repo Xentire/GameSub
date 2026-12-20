@@ -123,19 +123,13 @@ def should_keep_text(
     return True
 
 
-def extract_subtitle(
+def _collect_lines(
     items: Iterable[OcrItem],
     *,
-    min_score: float = 0.5,
-    source_language: str = "en",
-    target_language: str = "zh-CN",
-) -> str:
-    """把 OCR 结果整理成一条字幕文本。
-
-    - 过滤低置信度、纯数字/符号、已是目标语言的文本
-    - 同一水平行的碎片按 x 合并；多行按 y 从上到下拼接
-    - 重复文本去重
-    """
+    min_score: float,
+    source_language: str,
+    target_language: str,
+) -> list[_Line]:
     lines: list[_Line] = []
     for item in items:
         text = clean_ocr_text(item.text)
@@ -149,9 +143,30 @@ def extract_subtitle(
             continue
         x1, y1, x2, y2 = _rect(item.box)
         lines.append(_Line(text=text, score=item.score, x1=x1, y1=y1, x2=x2, y2=y2))
+    return lines
 
+
+def extract_subtitle_with_box(
+    items: Iterable[OcrItem],
+    *,
+    min_score: float = 0.5,
+    source_language: str = "en",
+    target_language: str = "zh-CN",
+) -> tuple[str, tuple[float, float, float, float] | None]:
+    """把 OCR 结果整理成一条字幕文本，并返回字幕在输入图像中的外接框 (x1, y1, x2, y2)。
+
+    - 过滤低置信度、纯数字/符号、已是目标语言的文本
+    - 同一水平行的碎片按 x 合并；多行按 y 从上到下拼接
+    - 重复文本去重
+    """
+    lines = _collect_lines(
+        items,
+        min_score=min_score,
+        source_language=source_language,
+        target_language=target_language,
+    )
     if not lines:
-        return ""
+        return "", None
 
     lines.sort(key=lambda line: (line.cy, line.x1))
     groups: list[list[_Line]] = []
@@ -167,7 +182,7 @@ def extract_subtitle(
         else:
             groups.append([line])
 
-    merged: list[tuple[float, str]] = []
+    rows: list[tuple[str, tuple[float, float, float, float]]] = []
     for group in groups:
         group.sort(key=lambda line: line.x1)
         parts = [group[0].text]
@@ -179,19 +194,82 @@ def extract_subtitle(
                 separator = ""
             parts.append(separator + current.text)
         text = clean_ocr_text("".join(parts))
-        if text:
-            merged.append((min(line.y1 for line in group), text))
-
-    merged.sort(key=lambda pair: pair[0])
-    seen: set[str] = set()
-    ordered: list[str] = []
-    for _, text in merged:
-        key = text.casefold()
-        if key in seen:
+        if not text:
             continue
-        seen.add(key)
-        ordered.append(text)
-    return " ".join(ordered)
+        bbox = (
+            min(line.x1 for line in group),
+            min(line.y1 for line in group),
+            max(line.x2 for line in group),
+            max(line.y2 for line in group),
+        )
+        rows.append((text, bbox))
+
+    rows.sort(key=lambda row: row[1][1])
+    # 相邻行间距近的视为同一段（如双行字幕）；间距远的是画面上其他文字（HUD/提示），单独成块
+    blocks: list[list[tuple[str, tuple[float, float, float, float]]]] = []
+    for row in rows:
+        if blocks:
+            prev = blocks[-1][-1][1]
+            gap = row[1][1] - prev[3]
+            line_height = max(prev[3] - prev[1], row[1][3] - row[1][1], 1.0)
+            if gap <= 1.5 * line_height:
+                blocks[-1].append(row)
+                continue
+        blocks.append([row])
+
+    candidates: list[tuple[str, tuple[float, float, float, float]]] = []
+    for block in blocks:
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for text, _ in block:
+            key = text.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            ordered.append(text)
+        if not ordered:
+            continue
+        bbox = (
+            min(b[0] for _, b in block),
+            min(b[1] for _, b in block),
+            max(b[2] for _, b in block),
+            max(b[3] for _, b in block),
+        )
+        candidates.append((clean_ocr_text(" ".join(ordered)), bbox))
+
+    if not candidates:
+        return "", None
+    # 字幕通常在画面底部：取最靠下的一块（同高时取更宽的）
+    text, bbox = max(candidates, key=lambda c: (c[1][3], c[1][2] - c[1][0]))
+    return text, bbox
+
+
+def ocr_boxes(items: Iterable[OcrItem]) -> list[tuple[float, float, float, float]]:
+    """返回所有 OCR 文本框 (x1, y1, x2, y2)，用于覆盖层避让画面上的其他文字。"""
+    boxes: list[tuple[float, float, float, float]] = []
+    for item in items:
+        try:
+            boxes.append(_rect(item.box))
+        except (TypeError, ValueError):
+            continue
+    return boxes
+
+
+def extract_subtitle(
+    items: Iterable[OcrItem],
+    *,
+    min_score: float = 0.5,
+    source_language: str = "en",
+    target_language: str = "zh-CN",
+) -> str:
+    """把 OCR 结果整理成一条字幕文本（只要文本，不要位置）。"""
+    text, _ = extract_subtitle_with_box(
+        items,
+        min_score=min_score,
+        source_language=source_language,
+        target_language=target_language,
+    )
+    return text
 
 
 def normalize_text(text: str) -> str:

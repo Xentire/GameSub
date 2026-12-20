@@ -50,9 +50,10 @@ class AppConfig:
     ocr_threads: int = 4
 
     # 字幕样式
+    subtitle_mode: str = "bilingual"  # bilingual=保留原文，中文显示在原字幕上方；replace=中文覆盖原字幕
     font_size: int = 0  # 0 = 按窗口高度自动
-    bg_opacity: int = 92  # 0-100（默认接近不透明，遮住原文字幕避免重影）
-    bottom_margin: float = 0.06  # 距窗口底部比例
+    bg_opacity: int = 78  # 0-100
+    bottom_margin: float = 0.06  # replace 模式距窗口底部比例 / bilingual 无定位时的兜底
     max_width_ratio: float = 0.9
 
     # 热键
@@ -114,3 +115,5 @@ class AppConfig:
         self.ocr_threads = min(32, max(1, int(self.ocr_threads)))
         if self.engine not in {"ollama", "openai"}:
             self.engine = "ollama"
+        if self.subtitle_mode not in {"bilingual", "replace"}:
+            self.subtitle_mode = "bilingual"

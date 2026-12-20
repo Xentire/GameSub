@@ -12,7 +12,7 @@ from . import windows
 from .capture import create_capture
 from .config import AppConfig
 from .ocr import OcrService
-from .subtitle import extract_subtitle, is_same_subtitle
+from .subtitle import extract_subtitle_with_box, is_same_subtitle, ocr_boxes
 from .translator import TranslationCache, TranslationError, TranslationService
 
 _logger = logging.getLogger("gamesub.pipeline")
@@ -21,7 +21,7 @@ _logger = logging.getLogger("gamesub.pipeline")
 class PipelineWorker(QThread):
     """后台流水线：抓帧 → 裁剪字幕区 → 帧差门控 → OCR → 去重 → 翻译。"""
 
-    subtitle_ready = Signal(str, str, float, float, bool)  # 原文, 译文, OCR ms, 翻译 ms, 是否缓存
+    subtitle_ready = Signal(str, str, float, float, bool, object)  # 原文, 译文, OCR ms, 翻译 ms, 是否缓存, 原文字幕框比例
     subtitle_cleared = Signal()
     status_changed = Signal(str)
     error_occurred = Signal(str)
@@ -123,7 +123,7 @@ class PipelineWorker(QThread):
                     time.sleep(0.5)
                     continue
                 last_ocr = time.perf_counter()
-                text = extract_subtitle(
+                text, bbox = extract_subtitle_with_box(
                     items,
                     min_score=cfg.ocr_min_score,
                     source_language=cfg.source_language,
@@ -143,7 +143,28 @@ class PipelineWorker(QThread):
                             continue
                         failures = 0
                         last_emit = translated
-                        self.subtitle_ready.emit(text, translated, ocr_ms, trans_ms, cached)
+                        frame_h, frame_w = frame.shape[:2]
+                        if frame_w > 0 and frame_h > 0:
+                            # 归一化为相对整帧的比例，UI 按客户区大小还原
+                            if bbox is not None:
+                                subtitle_ratio = (
+                                    bbox[0] / frame_w,
+                                    (top + bbox[1]) / frame_h,
+                                    bbox[2] / frame_w,
+                                    (top + bbox[3]) / frame_h,
+                                )
+                            else:
+                                subtitle_ratio = None
+                            # 画面底部识别到的所有文字框（含被过滤的数字/中文等），双语模式下覆盖层要避开它们
+                            obstacle_ratios = [
+                                (x1 / frame_w, (top + y1) / frame_h, x2 / frame_w, (top + y2) / frame_h)
+                                for x1, y1, x2, y2 in ocr_boxes(items)
+                            ]
+                        else:
+                            subtitle_ratio = None
+                            obstacle_ratios = []
+                        layout = {"subtitle": subtitle_ratio, "obstacles": obstacle_ratios}
+                        self.subtitle_ready.emit(text, translated, ocr_ms, trans_ms, cached, layout)
                     elif not last_emit:
                         # 同一句但上次翻译失败：重新尝试
                         last_text = ""
