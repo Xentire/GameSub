@@ -9,6 +9,7 @@ from collections import OrderedDict
 import requests
 
 from .config import AppConfig
+from .providers import api_base_url, missing_key_hint, provider_preset, resolve_api_key
 from .subtitle import cjk_ratio, clean_translation, latin_ratio, normalize_text
 
 _logger = logging.getLogger("gamesub.translator")
@@ -82,12 +83,34 @@ def is_valid_translation(source_text: str, translation: str, target_language: st
     return True
 
 
+def _attempt_plan(thinking_mode: str) -> tuple[tuple[bool, bool, bool], ...]:
+    """返回 (strict, simple, thinking) 尝试序列。
+
+    - off: 始终关闭思考，最多 3 次提示词重试（最快）
+    - auto: 先用关闭思考重试，语言校验仍失败时最后再开思考试一次
+    - on: 始终开启思考（更准但更慢）
+    """
+    mode = str(thinking_mode or "off").casefold()
+    if mode == "on":
+        return ((False, False, True), (True, False, True), (False, True, True))
+    if mode == "auto":
+        return (
+            (False, False, False),
+            (True, False, False),
+            (False, True, False),
+            (False, True, True),
+        )
+    return ((False, False, False), (True, False, False), (False, True, False))
+
+
 def _translate_validated(request, config: AppConfig, text: str) -> str:
     """调用模型并校验输出语言；不通过时依次用严格提示词、极简提示词重试。"""
-    attempts = ((False, False), (True, False), (False, True))
+    attempts = _attempt_plan(getattr(config, "thinking_mode", "off"))
     last_cleaned = ""
-    for strict, simple in attempts:
-        cleaned = clean_translation(request(text, strict=strict, simple=simple))
+    for strict, simple, thinking in attempts:
+        cleaned = clean_translation(
+            request(text, strict=strict, simple=simple, thinking=thinking)
+        )
         if cleaned and is_valid_translation(text, cleaned, config.target_language):
             return cleaned
         if cleaned:
@@ -102,8 +125,81 @@ def _looks_like_qwen35(model: str) -> bool:
     return name.startswith(("qwen3.5", "qwen3-5", "qwen35"))
 
 
+def _looks_like_openai_reasoning(model: str) -> bool:
+    name = model.casefold().replace("_", "-")
+    return name.startswith(("o1", "o3", "o4", "gpt-5"))
+
+
+def _join_endpoint(base_url: str, endpoint: str) -> str:
+    base = str(base_url or "").rstrip("/")
+    endpoint = "/" + endpoint.lstrip("/")
+    if base.endswith(endpoint):
+        return base
+    return base + endpoint
+
+
+def _models_endpoint(base_url: str) -> str:
+    base = str(base_url or "").rstrip("/")
+    for suffix in ("/chat/completions", "/messages", "/completions"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    return base + "/models"
+
+
+def _response_detail(response, limit: int = 300) -> str:
+    text = str(getattr(response, "text", "") or "").strip()
+    return text[:limit]
+
+
+def _raise_http_error(response, label: str, base_url: str, model: str) -> None:
+    status = int(getattr(response, "status_code", 0) or 0)
+    detail = _response_detail(response)
+    if status == 401:
+        raise TranslationError(f"{label} API Key 无效或未授权（401）。请检查 API Key。{detail}")
+    if status == 403:
+        raise TranslationError(f"{label} 拒绝访问（403），请确认账号权限或模型是否可用。{detail}")
+    if status == 404:
+        raise TranslationError(
+            f"{label} 模型或接口不存在（404）：模型 {model}，地址 {base_url}。{detail}"
+        )
+    if status == 429:
+        raise TranslationError(f"{label} 请求过于频繁或额度不足（429），请稍后重试。{detail}")
+    if status >= 400:
+        raise TranslationError(f"{label} 请求失败（HTTP {status}，模型 {model}）：{detail}")
+
+
 def _friendly_http_error(exc: Exception, base_url: str, model: str) -> str:
-    return f"本地模型请求失败（{base_url}，模型 {model}）：{exc}"
+    return f"请求失败（{base_url}，模型 {model}）：{exc}"
+
+
+_THINKING_KEYS = ("thinking", "reasoning_effort", "enable_thinking", "thinking_budget")
+_THINKING_REJECT_HINTS = (
+    "thinking",
+    "reasoning",
+    "unrecognized",
+    "unknown",
+    "extra",
+    "unsupported",
+    "not support",
+    "invalid_request",
+    "invalid parameter",
+)
+
+
+def _has_thinking_fields(payload: dict) -> bool:
+    return any(key in payload for key in _THINKING_KEYS)
+
+
+def _strip_thinking_fields(payload: dict) -> dict:
+    return {key: value for key, value in payload.items() if key not in _THINKING_KEYS}
+
+
+def _looks_like_thinking_rejection(status: int, text: str) -> bool:
+    if status not in (400, 422):
+        return False
+    lowered = str(text or "").casefold()
+    return any(hint in lowered for hint in _THINKING_REJECT_HINTS)
 
 
 class OllamaTranslator:
@@ -119,7 +215,9 @@ class OllamaTranslator:
         self.session = session or requests.Session()
         self._supports_think: bool | None = None
 
-    def _payload(self, text: str, *, strict: bool = False, simple: bool = False) -> dict:
+    def _payload(
+        self, text: str, *, strict: bool = False, simple: bool = False, thinking: bool = False
+    ) -> dict:
         options: dict = {
             "temperature": 0,
             "num_ctx": int(self.config.num_ctx),
@@ -146,7 +244,7 @@ class OllamaTranslator:
             ],
         }
         if self._supports_think is not False:
-            payload["think"] = False
+            payload["think"] = bool(thinking)
         return payload
 
     def _post_chat(self, payload: dict) -> dict:
@@ -175,8 +273,10 @@ class OllamaTranslator:
         except (requests.RequestException, ValueError) as exc:
             raise TranslationError(_friendly_http_error(exc, self.base_url, self.config.model)) from exc
 
-    def _request(self, text: str, *, strict: bool = False, simple: bool = False) -> str:
-        data = self._post_chat(self._payload(text, strict=strict, simple=simple))
+    def _request(
+        self, text: str, *, strict: bool = False, simple: bool = False, thinking: bool = False
+    ) -> str:
+        data = self._post_chat(self._payload(text, strict=strict, simple=simple, thinking=thinking))
         return str(data.get("message", {}).get("content", ""))
 
     def translate(self, text: str) -> str:
@@ -184,7 +284,7 @@ class OllamaTranslator:
 
     def warmup(self) -> None:
         # 预热只负责把模型加载进显存/内存，不校验输出语言
-        self._request("Hello.", strict=False)
+        self._request("Hello.", strict=False, thinking=False)
 
     def list_models(self) -> list[str]:
         try:
@@ -196,15 +296,48 @@ class OllamaTranslator:
         return sorted({str(item.get("name", "")).strip() for item in models if item.get("name")}, key=str.casefold)
 
 
+def _extract_openai_content(data: dict) -> str:
+    message = data["choices"][0]["message"]
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                if part.get("type") in (None, "text", "output_text"):
+                    parts.append(str(part.get("text") or ""))
+        return "".join(parts)
+    return str(content or "")
+
+
 class OpenAICompatTranslator:
-    """OpenAI 兼容接口（Ollama /v1、LM Studio、llama.cpp server、vLLM 等）。"""
+    """OpenAI 兼容接口：OpenAI、DeepSeek、通义千问 DashScope、Ollama /v1、LM Studio 等。"""
 
     def __init__(self, config: AppConfig, session: requests.Session | None = None) -> None:
         self.config = config
-        self.base_url = config.openai_base_url.rstrip("/")
+        engine = str(config.engine or "openai").casefold()
+        if engine not in {"openai", "deepseek", "qwen"}:
+            engine = "openai"
+        self.provider = engine
+        self.preset = provider_preset(engine)
+        self.base_url = api_base_url(engine, config.openai_base_url)
         self.session = session or requests.Session()
 
-    def _payload(self, text: str, *, strict: bool = False, simple: bool = False) -> dict:
+    def _headers(self) -> dict[str, str]:
+        key = resolve_api_key(self.provider, self.config.openai_api_key, self.base_url)
+        if not key:
+            raise TranslationError(missing_key_hint(self.provider))
+        return {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+        }
+
+    def _payload(
+        self, text: str, *, strict: bool = False, simple: bool = False, thinking: bool = False
+    ) -> dict:
         payload: dict = {
             "model": self.config.model,
             "temperature": 0,
@@ -221,48 +354,204 @@ class OpenAICompatTranslator:
                 {"role": "user", "content": text},
             ],
         }
-        if _looks_like_qwen35(self.config.model):
-            payload["reasoning_effort"] = "none"
+        if self.provider == "deepseek":
+            # DeepSeek V4/chat：thinking.type=disabled 可关闭深度思考，显著提速
+            payload["max_tokens"] = 1536 if thinking else 256
+            payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
+        elif self.provider == "qwen":
+            # DashScope 兼容接口：Qwen3 等混合推理模型通过 enable_thinking 控制
+            payload["max_tokens"] = 1536 if thinking else 256
+            payload["enable_thinking"] = bool(thinking)
+        elif _looks_like_openai_reasoning(self.config.model):
+            # OpenAI 推理模型（o 系列 / GPT-5）：关闭时用 low 尽量少思考
+            payload.pop("temperature", None)
+            payload["reasoning_effort"] = "medium" if thinking else "low"
+        elif _looks_like_qwen35(self.config.model):
+            # 本地 OpenAI 兼容接口上的 qwen3.5* 支持 reasoning_effort=none 关闭思考
+            payload["reasoning_effort"] = "low" if thinking else "none"
         return payload
 
-    def _request(self, text: str, *, strict: bool = False, simple: bool = False) -> str:
-        url = f"{self.base_url}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.config.openai_api_key or 'local'}",
-            "Content-Type": "application/json",
-        }
+    def _post_chat(self, payload: dict, headers: dict[str, str]):
+        url = _join_endpoint(self.base_url, "/chat/completions")
         try:
             response = self.session.post(
-                url,
-                headers=headers,
-                json=self._payload(text, strict=strict, simple=simple),
-                timeout=(3, self.config.timeout_s),
+                url, headers=headers, json=payload, timeout=(5, self.config.timeout_s)
             )
-            response.raise_for_status()
-            data = response.json()
-            content = data["choices"][0]["message"]["content"]
-        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
-            raise TranslationError(_friendly_http_error(exc, self.base_url, self.config.model)) from exc
-        return str(content or "")
+        except requests.RequestException as exc:
+            raise TranslationError(
+                f"无法连接 {self.preset.label}（{self.base_url}）：{exc}"
+            ) from exc
+        if _has_thinking_fields(payload) and _looks_like_thinking_rejection(
+            response.status_code, getattr(response, "text", "")
+        ):
+            # 某些模型/兼容网关不认识思考控制参数：去掉后重试一次
+            retry_payload = _strip_thinking_fields(payload)
+            try:
+                response = self.session.post(
+                    url, headers=headers, json=retry_payload, timeout=(5, self.config.timeout_s)
+                )
+            except requests.RequestException as exc:
+                raise TranslationError(
+                    f"无法连接 {self.preset.label}（{self.base_url}）：{exc}"
+                ) from exc
+        if response.status_code >= 400:
+            _raise_http_error(response, self.preset.label, self.base_url, self.config.model)
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise TranslationError(
+                f"{self.preset.label} 返回了无法解析的内容（{self.base_url}）：{_response_detail(response)}"
+            ) from exc
+
+    def _request(
+        self, text: str, *, strict: bool = False, simple: bool = False, thinking: bool = False
+    ) -> str:
+        headers = self._headers()
+        payload = self._payload(text, strict=strict, simple=simple, thinking=thinking)
+        data = self._post_chat(payload, headers)
+        try:
+            return _extract_openai_content(data)
+        except (KeyError, IndexError, TypeError) as exc:
+            raise TranslationError(
+                f"{self.preset.label} 返回格式异常：{str(data)[:300]}"
+            ) from exc
 
     def translate(self, text: str) -> str:
         return _translate_validated(self._request, self.config, text)
 
     def warmup(self) -> None:
-        self._request("Hello.", strict=False)
+        self._request("Hello.", strict=False, thinking=False)
 
     def list_models(self) -> list[str]:
         try:
-            response = self.session.get(f"{self.base_url}/models", timeout=4)
+            headers = self._headers()
+        except TranslationError:
+            return []
+        url = _models_endpoint(self.base_url)
+        try:
+            response = self.session.get(url, headers=headers, timeout=8)
             response.raise_for_status()
             data = response.json().get("data", [])
-        except (requests.RequestException, ValueError):
+        except (requests.RequestException, ValueError, AttributeError):
+            return []
+        return sorted({str(item.get("id", "")).strip() for item in data if item.get("id")}, key=str.casefold)
+
+
+class ClaudeTranslator:
+    """Anthropic Claude Messages API（/v1/messages）。"""
+
+    def __init__(self, config: AppConfig, session: requests.Session | None = None) -> None:
+        self.config = config
+        self.preset = provider_preset("claude")
+        self.base_url = api_base_url("claude", config.openai_base_url)
+        self.session = session or requests.Session()
+
+    def _headers(self) -> dict[str, str]:
+        key = resolve_api_key("claude", self.config.openai_api_key, self.base_url)
+        if not key:
+            raise TranslationError(missing_key_hint("claude"))
+        return {
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+
+    def _payload(
+        self, text: str, *, strict: bool = False, simple: bool = False, thinking: bool = False
+    ) -> dict:
+        payload: dict = {
+            "model": self.config.model,
+            "max_tokens": 2048 if thinking else 256,
+            "system": build_system_prompt(
+                self.config.source_language,
+                self.config.target_language,
+                strict=strict,
+                simple=simple,
+            ),
+            "messages": [{"role": "user", "content": text}],
+        }
+        if thinking:
+            payload["thinking"] = {"type": "enabled", "budget_tokens": 1024}
+        else:
+            payload["temperature"] = 0
+            payload["thinking"] = {"type": "disabled"}
+        return payload
+
+    def _post_messages(self, payload: dict, headers: dict[str, str]):
+        url = _join_endpoint(self.base_url, "/messages")
+        try:
+            response = self.session.post(
+                url, headers=headers, json=payload, timeout=(5, self.config.timeout_s)
+            )
+        except requests.RequestException as exc:
+            raise TranslationError(
+                f"无法连接 {self.preset.label}（{self.base_url}）：{exc}"
+            ) from exc
+        if _has_thinking_fields(payload) and _looks_like_thinking_rejection(
+            response.status_code, getattr(response, "text", "")
+        ):
+            retry_payload = _strip_thinking_fields(payload)
+            if "temperature" not in retry_payload:
+                retry_payload["temperature"] = 0
+            try:
+                response = self.session.post(
+                    url, headers=headers, json=retry_payload, timeout=(5, self.config.timeout_s)
+                )
+            except requests.RequestException as exc:
+                raise TranslationError(
+                    f"无法连接 {self.preset.label}（{self.base_url}）：{exc}"
+                ) from exc
+        if response.status_code >= 400:
+            _raise_http_error(response, self.preset.label, self.base_url, self.config.model)
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise TranslationError(
+                f"{self.preset.label} 返回了无法解析的内容（{self.base_url}）：{_response_detail(response)}"
+            ) from exc
+
+    def _request(
+        self, text: str, *, strict: bool = False, simple: bool = False, thinking: bool = False
+    ) -> str:
+        headers = self._headers()
+        payload = self._payload(text, strict=strict, simple=simple, thinking=thinking)
+        data = self._post_messages(payload, headers)
+        content = data.get("content", [])
+        if isinstance(content, str):
+            return content
+        parts: list[str] = []
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    parts.append(str(block.get("text") or ""))
+        return "".join(parts)
+
+    def translate(self, text: str) -> str:
+        return _translate_validated(self._request, self.config, text)
+
+    def warmup(self) -> None:
+        self._request("Hello.", strict=False, thinking=False)
+
+    def list_models(self) -> list[str]:
+        try:
+            headers = self._headers()
+        except TranslationError:
+            return []
+        url = _models_endpoint(self.base_url)
+        try:
+            response = self.session.get(url, headers=headers, timeout=8)
+            response.raise_for_status()
+            data = response.json().get("data", [])
+        except (requests.RequestException, ValueError, AttributeError):
             return []
         return sorted({str(item.get("id", "")).strip() for item in data if item.get("id")}, key=str.casefold)
 
 
 def create_translator(config: AppConfig):
-    if config.engine == "openai":
+    engine = str(config.engine or "ollama").casefold()
+    if engine == "claude":
+        return ClaudeTranslator(config)
+    if engine in {"openai", "deepseek", "qwen"}:
         return OpenAICompatTranslator(config)
     return OllamaTranslator(config)
 
@@ -309,7 +598,12 @@ class TranslationService:
 
     @property
     def cache_prefix(self) -> str:
-        return f"{self.config.engine}|{self.config.model}|{self.config.source_language}|{self.config.target_language}"
+        engine = str(self.config.engine or "ollama")
+        base = self.config.ollama_url if engine == "ollama" else self.config.openai_base_url
+        return (
+            f"{engine}|{base}|{self.config.model}|{self.config.thinking_mode}|"
+            f"{self.config.source_language}|{self.config.target_language}"
+        )
 
     def translate(self, text: str) -> tuple[str, bool, float]:
         """返回 (译文, 是否命中缓存, 耗时毫秒)。"""

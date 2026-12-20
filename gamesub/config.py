@@ -27,11 +27,12 @@ class AppConfig:
     window_title: str = ""
 
     # 翻译引擎
-    engine: str = "ollama"  # ollama | openai
+    engine: str = "ollama"  # ollama | deepseek | qwen | openai | claude
     ollama_url: str = "http://127.0.0.1:11434"
     model: str = "qwen2.5:1.5b"
-    openai_base_url: str = "http://127.0.0.1:11434/v1"
-    openai_api_key: str = "ollama"
+    openai_base_url: str = ""  # 云端 API / 自定义兼容接口的 Base URL；留空使用引擎默认地址
+    openai_api_key: str = ""  # 云端 API Key（也可用环境变量，见 providers.py）
+    thinking_mode: str = "off"  # off=关闭思考（最快）；auto=校验失败再开；on=始终开启
     source_language: str = "en"
     target_language: str = "zh-CN"
 
@@ -114,7 +115,9 @@ class AppConfig:
         self.num_gpu = max(-1, int(self.num_gpu))
         self.timeout_s = min(600.0, max(5.0, float(self.timeout_s)))
         self.ocr_threads = min(32, max(1, int(self.ocr_threads)))
-        if self.engine not in {"ollama", "openai"}:
+        if self.engine not in {"ollama", "deepseek", "qwen", "openai", "claude"}:
             self.engine = "ollama"
+        if self.thinking_mode not in {"off", "auto", "on"}:
+            self.thinking_mode = "off"
         if self.subtitle_mode not in {"bilingual", "replace"}:
             self.subtitle_mode = "bilingual"

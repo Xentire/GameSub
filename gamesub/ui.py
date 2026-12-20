@@ -30,6 +30,7 @@ from . import version, windows
 from .config import AppConfig
 from .overlay import SubtitleOverlayManager
 from .pipeline import PipelineWorker
+from .providers import PROVIDER_ORDER, PROVIDER_PRESETS, missing_key_hint, provider_preset, resolve_api_key
 from .theme import STYLESHEET
 from .translator import LANGUAGE_CHOICES, TranslationCache, TranslationService
 
@@ -65,7 +66,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(version.APP_TITLE)
         self.setWindowIcon(_make_icon())
-        self.resize(580, 780)
+        self.resize(580, 820)
         self.setMinimumWidth(540)
 
         self.config = AppConfig.load()
@@ -125,8 +126,10 @@ class MainWindow(QMainWindow):
         target_form.addRow("目标窗口", window_row)
 
         self.engine_combo = QComboBox()
-        self.engine_combo.addItem("Ollama 本地模型（推荐）", "ollama")
-        self.engine_combo.addItem("OpenAI 兼容接口", "openai")
+        for engine in PROVIDER_ORDER:
+            preset = PROVIDER_PRESETS[engine]
+            label = f"{preset.label}（免费本地）" if engine == "ollama" else preset.label
+            self.engine_combo.addItem(label, engine)
         target_form.addRow("翻译引擎", self.engine_combo)
 
         self.url_label = QLabel("Ollama 地址")
@@ -136,6 +139,7 @@ class MainWindow(QMainWindow):
         self.key_label = QLabel("API Key")
         self.key_edit = QLineEdit()
         self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_edit.setPlaceholderText("填写 API Key，或留空读取环境变量")
         target_form.addRow(self.key_label, self.key_edit)
 
         model_row = QWidget()
@@ -150,6 +154,16 @@ class MainWindow(QMainWindow):
         model_layout.addWidget(self.model_combo, 1)
         model_layout.addWidget(self.models_btn)
         target_form.addRow("模型", model_row)
+
+        self.thinking_combo = QComboBox()
+        self.thinking_combo.addItem("关闭：最快，适合实时字幕（推荐）", "off")
+        self.thinking_combo.addItem("自动：默认关闭，语言校验失败时再开思考", "auto")
+        self.thinking_combo.addItem("开启：更准确但更慢，适合质量优先", "on")
+        self.thinking_combo.setToolTip(
+            "控制支持深度思考的模型：DeepSeek / Qwen / OpenAI 推理模型默认关闭思考以降低延迟；"
+            "Claude 默认不开启扩展思考。选择「自动」时仅在译文语言校验失败后才尝试开启。"
+        )
+        target_form.addRow("深度思考", self.thinking_combo)
         root.addWidget(target_group)
 
         # ---- 字幕与性能
@@ -276,6 +290,7 @@ class MainWindow(QMainWindow):
         self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
         self.mode_combo.currentIndexChanged.connect(self._on_style_changed)
         self.scan_combo.currentIndexChanged.connect(self._on_style_changed)
+        self.thinking_combo.currentIndexChanged.connect(self._on_style_changed)
         self.test_finished.connect(self._on_test_finished)
         self.models_fetched.connect(self._on_models_fetched)
         self.windows_refreshed.connect(self._on_windows_refreshed)
@@ -300,6 +315,7 @@ class MainWindow(QMainWindow):
     def _load_config_to_ui_inner(self) -> None:
         cfg = self.config
         self._set_combo_data(self.engine_combo, cfg.engine)
+        self._set_combo_data(self.thinking_combo, cfg.thinking_mode)
         self._set_combo_data(self.mode_combo, cfg.subtitle_mode)
         self._set_combo_data(self.scan_combo, cfg.scan_mode)
         self._set_combo_data(self.source_combo, cfg.source_language)
@@ -313,9 +329,17 @@ class MainWindow(QMainWindow):
         self.font_slider.setValue(int(cfg.font_size))
         self.opacity_slider.setValue(int(cfg.bg_opacity))
         self.margin_slider.setValue(int(round(cfg.bottom_margin * 100)))
-        self.key_edit.setText(cfg.openai_api_key)
-        self.model_combo.addItem(cfg.model)
-        self.model_combo.setCurrentText(cfg.model)
+        engine = str(cfg.engine or "ollama")
+        preset = provider_preset(engine)
+        if engine == "ollama":
+            self.url_edit.setText(cfg.ollama_url or preset.default_base_url)
+        else:
+            self.url_edit.setText(cfg.openai_base_url or preset.default_base_url)
+        configured_key = str(cfg.openai_api_key or "").strip()
+        if configured_key.casefold() in {"ollama", "local"}:
+            configured_key = ""
+        self.key_edit.setText(configured_key)
+        self._populate_model_choices(engine, cfg.model or preset.default_model)
         self._sync_engine_fields()
         self._sync_scan_fields()
         self.overlay.apply_style(
@@ -334,6 +358,22 @@ class MainWindow(QMainWindow):
         if index >= 0:
             combo.setCurrentIndex(index)
 
+    def _populate_model_choices(self, engine: str, current_model: str = "") -> None:
+        """按当前引擎填充推荐模型，并保留用户已填写的自定义模型名。"""
+        preset = provider_preset(engine)
+        current = str(current_model or "").strip()
+        models = list(preset.suggested_models)
+        if current and current not in models:
+            models.insert(0, current)
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        self.model_combo.addItems(models)
+        if current:
+            self.model_combo.setCurrentText(current)
+        elif models:
+            self.model_combo.setCurrentText(models[0])
+        self.model_combo.blockSignals(False)
+
     def _sync_scan_fields(self) -> None:
         """全屏模式隐藏“底部占比”，避免误以为只扫描底部。"""
         full = str(self.scan_combo.currentData() or "full") == "full"
@@ -343,19 +383,32 @@ class MainWindow(QMainWindow):
             self._band_form_label.setVisible(not full)
 
     def _sync_engine_fields(self) -> None:
-        engine = self.engine_combo.currentData()
-        if engine == "openai":
-            self.url_label.setText("Base URL")
-            self.url_edit.setText(self.config.openai_base_url)
-            self.key_label.setVisible(True)
-            self.key_edit.setVisible(True)
-        else:
+        engine = str(self.engine_combo.currentData() or "ollama")
+        preset = provider_preset(engine)
+        if engine == "ollama":
             self.url_label.setText("Ollama 地址")
-            self.url_edit.setText(self.config.ollama_url)
             self.key_label.setVisible(False)
             self.key_edit.setVisible(False)
+            self.thinking_combo.setEnabled(True)
+        else:
+            self.url_label.setText("Base URL")
+            self.key_label.setVisible(True)
+            self.key_edit.setVisible(True)
+            env_hint = " / ".join(preset.env_vars)
+            self.key_edit.setPlaceholderText(
+                f"填写 API Key，或留空读取环境变量 {env_hint}" if env_hint else "填写 API Key"
+            )
+            self.thinking_combo.setEnabled(True)
 
     def _on_engine_changed(self, *_args) -> None:
+        engine = str(self.engine_combo.currentData() or "ollama")
+        preset = provider_preset(engine)
+        if not getattr(self, "_loading", False):
+            self.url_edit.setText(preset.default_base_url)
+            key_text = self.key_edit.text().strip()
+            if key_text.casefold() in {"ollama", "local"}:
+                self.key_edit.setText("")
+            self._populate_model_choices(engine, preset.default_model)
         self._sync_engine_fields()
         self._save_from_ui()
 
@@ -363,15 +416,17 @@ class MainWindow(QMainWindow):
         cfg = replace(self.config)
         cfg.window_hwnd = int(self.window_combo.currentData() or 0)
         cfg.window_title = self.window_combo.currentText().strip() if cfg.window_hwnd else ""
-        cfg.engine = str(self.engine_combo.currentData() or "ollama")
+        engine = str(self.engine_combo.currentData() or "ollama")
+        cfg.engine = engine
         cfg.subtitle_mode = str(self.mode_combo.currentData() or "bilingual")
         cfg.scan_mode = str(self.scan_combo.currentData() or "full")
+        cfg.thinking_mode = str(self.thinking_combo.currentData() or "off")
         url = self.url_edit.text().strip()
-        if cfg.engine == "openai":
-            cfg.openai_base_url = url or cfg.openai_base_url
-        else:
+        if engine == "ollama":
             cfg.ollama_url = url or cfg.ollama_url
-        cfg.openai_api_key = self.key_edit.text().strip() or "local"
+        else:
+            cfg.openai_base_url = url or provider_preset(engine).default_base_url
+        cfg.openai_api_key = self.key_edit.text().strip()
         cfg.model = self.model_combo.currentText().strip()
         cfg.source_language = str(self.source_combo.currentData() or "en")
         cfg.target_language = str(self.target_combo.currentData() or "zh-CN")
@@ -500,6 +555,7 @@ class MainWindow(QMainWindow):
             self.source_combo,
             self.target_combo,
             self.scan_combo,
+            self.thinking_combo,
             self.gpu_combo,
             self.ctx_combo,
             self.test_btn,
@@ -514,6 +570,10 @@ class MainWindow(QMainWindow):
         if not cfg.model:
             QMessageBox.warning(self, "GameSub", "请填写或选择本地模型名称。")
             return
+        if cfg.engine != "ollama" and provider_preset(cfg.engine).requires_key:
+            if not resolve_api_key(cfg.engine, cfg.openai_api_key, cfg.openai_base_url):
+                QMessageBox.warning(self, "GameSub", missing_key_hint(cfg.engine))
+                return
         self.config = cfg
         self.config.save()
         self._active_config = cfg
