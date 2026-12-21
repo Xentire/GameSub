@@ -47,7 +47,7 @@ class AppConfig:
     band_ratio: float = 0.32  # bottom 模式下只 OCR 窗口底部这一比例的区域
     interval_ms: int = 280  # 采帧 + OCR 循环间隔
     ocr_min_score: float = 0.5
-    clear_after_s: float = 2.2  # 多久没识别到字幕就清空覆盖层
+    clear_after_s: float = 0.25  # 画面文本消失后多久清空覆盖层（秒）；0.25s 内文本恢复则不闪
     similarity: float = 0.86  # 字幕相似度阈值，高于此值视为同一句
     ocr_threads: int = 4
 
@@ -91,6 +91,9 @@ class AppConfig:
             except (TypeError, ValueError):
                 _logger.warning("配置项 %s 值非法，忽略：%r", key, value)
         cfg.clamp()
+        # 旧版本默认 clear_after_s=2.2 会让译文在原文消失后滞留过久，这里自动迁移为新默认值
+        if abs(float(cfg.clear_after_s) - 2.2) < 1e-6:
+            cfg.clear_after_s = cls().clear_after_s
         return cfg
 
     def save(self, path: Path | None = None) -> None:

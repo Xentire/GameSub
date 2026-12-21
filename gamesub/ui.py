@@ -77,6 +77,8 @@ class MainWindow(QMainWindow):
         self._active_config: AppConfig | None = None
         self._last_translation = ""
         self._last_payload: dict | None = None
+        self._last_scene_payload: dict | None = None
+        self._last_scene_rect: QRect | None = None
         self._hotkey_id = 0x4753  # "GS"
         self._hotkey_registered = False
         self._loading = False
@@ -579,6 +581,8 @@ class MainWindow(QMainWindow):
         self._active_config = cfg
         self._last_translation = ""
         self._last_payload = None
+        self._last_scene_payload = None
+        self._last_scene_rect = None
         self.overlay.clear()
         self.overlay.apply_style(
             mode=cfg.subtitle_mode,
@@ -618,6 +622,8 @@ class MainWindow(QMainWindow):
     def _cleanup_worker_state(self) -> None:
         self.worker = None
         self._running = False
+        self._last_scene_payload = None
+        self._last_scene_rect = None
         self.overlay.clear()
         self.overlay.set_target_rect(None)
         self.start_btn.setText("开始字幕 (F8)")
@@ -663,6 +669,8 @@ class MainWindow(QMainWindow):
     def _on_subtitle_cleared(self) -> None:
         self._last_translation = ""
         self._last_payload = None
+        self._last_scene_payload = None
+        self._last_scene_rect = None
         self.overlay.clear()
 
     def _on_error(self, message: str) -> None:
@@ -681,13 +689,20 @@ class MainWindow(QMainWindow):
         rect = windows.get_client_rect(cfg.window_hwnd)
         payload = self._last_payload
         if foreground and rect and payload and payload.get("items"):
-            self.overlay.set_scene(
-                QRect(*rect),
-                payload.get("items") or [],
-                payload.get("obstacles") or [],
-            )
-        else:
+            target = QRect(*rect)
+            # 只有 payload 或窗口位置变化时才重排覆盖层；否则每 120ms 重排/置顶会拖慢游戏
+            if payload is not self._last_scene_payload or target != self._last_scene_rect:
+                self.overlay.set_scene(
+                    target,
+                    payload.get("items") or [],
+                    payload.get("obstacles") or [],
+                )
+                self._last_scene_payload = payload
+                self._last_scene_rect = target
+        elif self._last_scene_payload is not None or self._last_scene_rect is not None:
             self.overlay.set_target_rect(None)
+            self._last_scene_payload = None
+            self._last_scene_rect = None
 
     # ------------------------------------------------------------------ 测试翻译
     def _test_translate(self) -> None:

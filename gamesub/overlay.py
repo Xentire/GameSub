@@ -203,6 +203,7 @@ class SubtitleOverlay(QWidget):
         self._font_family = "Microsoft YaHei UI"
         self._show_original = False
         self._prefer_side = False
+        self._placed_once = False
 
     # ------------------------------------------------------------------ 公共接口
     def apply_style(
@@ -312,11 +313,59 @@ class SubtitleOverlay(QWidget):
                 self.show()
             self.raise_()
 
+    def update_scene(
+        self,
+        target: QRect | None,
+        source: QRect | None,
+        obstacles: list[QRect] | None,
+        *,
+        text: str,
+        original: str = "",
+        prefer_side: bool = False,
+    ) -> None:
+        """一次性更新目标窗口/原文位置/避让框/译文，只在真正变化时重排与刷新。"""
+        text = (text or "").strip()
+        new_target = QRect(target) if target is not None else None
+        new_source = QRect(source) if source is not None else None
+        new_obstacles = [QRect(r) for r in (obstacles or []) if r is not None and not r.isEmpty()]
+        new_side = bool(prefer_side)
+        text_changed = self._text != text or self._original != original
+        changed = (
+            text_changed
+            or self._target != new_target
+            or self._source_rect != new_source
+            or self._obstacles != new_obstacles
+            or self._prefer_side != new_side
+        )
+        self._target = new_target
+        self._source_rect = new_source
+        self._obstacles = new_obstacles
+        self._prefer_side = new_side
+        self._text = text
+        self._original = original
+        if not text or new_target is None:
+            if self.isVisible():
+                self.hide()
+            return
+        if changed or not self._placed_once:
+            self._relayout()
+            self._placed_once = True
+        # 只在首次显示或文本变化时置顶，避免高频 raise_() 干扰游戏窗口
+        if not self._native_ready:
+            self._native_ready = True
+            make_overlay_window(int(self.winId()))
+        if not self.isVisible():
+            self.show()
+            self.raise_()
+        elif text_changed:
+            self.raise_()
+
     def clear_subtitle(self) -> None:
         self._text = ""
         self._original = ""
         self._source_rect = None
         self._obstacles = []
+        self._placed_once = False
         if self.isVisible():
             self.hide()
 
@@ -415,6 +464,7 @@ class SubtitleOverlayManager:
         self._items: list[dict] = []
         self._obstacles: list[tuple[float, float, float, float]] = []
         self._active: list[tuple[dict, SubtitleOverlay]] = []
+        self._scene_key: tuple | None = None
 
     # ------------------------------------------------------------------ 公共接口
     def apply_style(
@@ -457,20 +507,45 @@ class SubtitleOverlayManager:
 
         ``items`` 每项：``{"original", "translated", "source": (x1,y1,x2,y2) 比例, "kind"}``；
         ``obstacles`` 为所有 OCR 文字框相对客户区的比例。
+        场景未变化时直接返回，避免高频重复布局与置顶刷新。
         """
         if target is None:
             self._target = None
+            self._scene_key = None
             self.clear()
             return
-        self._target = QRect(target)
-        self._items = [dict(item) for item in (items or []) if str(item.get("translated") or "").strip()]
-        self._obstacles = list(obstacles or [])
+        target_rect = QRect(target)
+        clean_items = [dict(item) for item in (items or []) if str(item.get("translated") or "").strip()]
+        clean_obstacles = list(obstacles or [])
+        key = (
+            target_rect.x(),
+            target_rect.y(),
+            target_rect.width(),
+            target_rect.height(),
+            tuple(
+                (
+                    str(item.get("translated") or ""),
+                    str(item.get("original") or ""),
+                    str(item.get("kind") or ""),
+                    repr(item.get("source")),
+                )
+                for item in clean_items
+            ),
+            repr(clean_obstacles),
+        )
+        if key == self._scene_key:
+            return
+        self._scene_key = key
+        self._target = target_rect
+        self._items = clean_items
+        self._obstacles = clean_obstacles
         self._relayout()
 
     def clear(self) -> None:
         self._items = []
         self._obstacles = []
         self._active = []
+        self._scene_key = None
         for overlay in self._overlays:
             overlay.clear_subtitle()
 
@@ -534,8 +609,6 @@ class SubtitleOverlayManager:
         active: list[tuple[dict, SubtitleOverlay]] = []
         for index, item in enumerate(ordered):
             overlay = self._ensure_overlay(index)
-            overlay.apply_style(**self._style)
-            overlay.set_logical_target(target_logical)
             source_logical: QRect | None = None
             src = item.get("source")
             if src:
@@ -550,10 +623,14 @@ class SubtitleOverlayManager:
                     source_logical = SubtitleOverlay._to_logical_rect(source_rect)
                 except (TypeError, ValueError):
                     source_logical = None
-            overlay.set_logical_source(source_logical)
-            overlay.set_logical_obstacles(obstacles + placed)
-            overlay.set_preferred_side(item.get("kind") == "menu")
-            overlay.set_subtitle(str(item.get("translated") or ""), str(item.get("original") or ""))
+            overlay.update_scene(
+                target_logical,
+                source_logical,
+                obstacles + placed,
+                text=str(item.get("translated") or ""),
+                original=str(item.get("original") or ""),
+                prefer_side=item.get("kind") == "menu",
+            )
             if overlay.isVisible():
                 placed.append(overlay.geometry())
             active.append((item, overlay))

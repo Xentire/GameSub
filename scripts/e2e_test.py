@@ -430,7 +430,16 @@ def run_pipeline(app: QApplication, win: FakeGameWindow, cfg: AppConfig, seconds
     cfg.window_title = win.windowTitle()
 
     if not force_foreground(cfg.window_hwnd):
-        print("[WARN] 合成窗口未能切到前台，流水线会因前台判断而空转，请保持该窗口在最前面重试")
+        print("[WARN] 合成窗口未能切到前台，测试环境将放宽前台判断以便继续验证流水线")
+    # 某些非交互/提权桌面会话里 SetForegroundWindow 会被系统拦截，这里只对合成测试窗口放宽前台判断
+    orig_is_foreground = windows.is_foreground
+
+    def _test_is_foreground(hwnd: int) -> bool:
+        if int(hwnd) == int(cfg.window_hwnd):
+            return True
+        return orig_is_foreground(hwnd)
+
+    windows.is_foreground = _test_is_foreground
 
     worker = PipelineWorker(cfg, cache=TranslationCache())
     ready: list[dict] = []
@@ -550,6 +559,7 @@ def run_pipeline(app: QApplication, win: FakeGameWindow, cfg: AppConfig, seconds
     pump(app, 0.2)
     active_snapshot = [(overlay.current_text(), overlay.geometry().getRect()) for _, overlay in active]
     manager.close()
+    windows.is_foreground = orig_is_foreground
 
     print(f"状态流转：{' → '.join(statuses) if statuses else '（无）'}")
     print(f"subtitle_ready 次数：{len(ready)}  清空次数：{cleared[0]}  错误：{errors if errors else '无'}")
