@@ -3,6 +3,9 @@ from __future__ import annotations
 import logging
 import time
 
+import cv2
+import numpy as np
+
 from .subtitle import OcrItem
 
 _logger = logging.getLogger("gamesub.ocr")
@@ -27,6 +30,7 @@ class OcrService:
             self._engine = RapidOCR(
                 det_limit_type="max",
                 det_limit_side_len=960,
+                use_cls=False,  # 游戏文本基本是水平排列，跳过方向分类可省 10~20% 耗时
                 intra_op_num_threads=self.threads,
                 inter_op_num_threads=1,
             )
@@ -35,6 +39,14 @@ class OcrService:
                 self._engine = RapidOCR(intra_op_num_threads=self.threads)
             except TypeError:
                 self._engine = RapidOCR()
+        # 提前跑一张小图，把 ONNX 推理和检测/识别模型预热掉，
+        # 否则第一帧真实画面要额外多花 1~3 秒。
+        try:
+            warmup = np.full((96, 320, 3), 18, dtype=np.uint8)
+            cv2.putText(warmup, "Warmup", (16, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (240, 240, 240), 2, cv2.LINE_AA)
+            self._engine(warmup)
+        except Exception:  # noqa: BLE001
+            _logger.debug("RapidOCR 预热失败（忽略）", exc_info=True)
         _logger.info("RapidOCR 初始化完成（threads=%s）", self.threads)
 
     def recognize(self, image_bgr) -> tuple[list[OcrItem], float]:

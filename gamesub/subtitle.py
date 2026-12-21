@@ -79,9 +79,26 @@ _UI_NOISE_COMPACT = {
     "skipconfig",
     "configskip",
     "systemsettingshelp",
+    # 平台/按键/性能叠加层文字，不是游戏台词
+    "esc",
+    "discord",
+    "steam",
+    "overwolf",
+    "nvidia",
+    "geforce",
+    "geforceexperience",
+    "amd",
+    "radeon",
+    "obs",
+    "obsstudio",
+    "xboxgamebar",
+    "gamebar",
+    "msiafterburner",
+    "rtss",
+    "shadowplay",
 }
 _UI_NOISE_PATTERNS = (
-    re.compile(r"^fps\b[\s\d|:.,/\-]*$", re.IGNORECASE),
+    re.compile(r"^fps\s*[:：]?\s*\d", re.IGNORECASE),
     re.compile(r"^system\s+settings\s+help\b", re.IGNORECASE),
     re.compile(r"\bskip\s*already\s*read\s*text\b", re.IGNORECASE),
     re.compile(r"^already\s*read\s*text\b", re.IGNORECASE),
@@ -160,8 +177,8 @@ def should_keep_text(
 
     source_is_zh = source_language.startswith("zh")
     target_is_zh = target_language.startswith("zh")
-    if target_is_zh and not source_is_zh and cjk_ratio(text) >= 0.45:
-        # 字幕本身就是中文，不需要再翻译
+    if target_is_zh and not source_is_zh and cjk_ratio(text) >= 0.3:
+        # 字幕/UI 本身已经带中文（包括 ESC（取消）这类中英混合），不需要再翻译
         return False
     if source_language == "en" and latin_ratio(text) < 0.5:
         # 英文源下过滤掉误识别出来的日文/俄文等噪声

@@ -81,6 +81,7 @@ class PipelineWorker(QThread):
         has_emit = False
         prev_small = None
         failures = 0
+        failed_until: dict[str, float] = {}
         self._was_foreground = False
         self._last_error = ""
 
@@ -153,13 +154,20 @@ class PipelineWorker(QThread):
                         results: list[tuple[object, str]] = []
                         all_cached = True
                         last_exc: Exception | None = None
+                        now_perf = time.perf_counter()
                         for block in blocks:
+                            failed_key = normalize_text(block.text)
+                            if failed_until.get(failed_key, 0.0) > now_perf:
+                                # 该文本刚翻译失败过，短时间内不再重复请求模型，避免每帧卡在噪声/专名上
+                                continue
                             try:
                                 translated, cached, _single_ms = self._service.translate(block.text)
                             except TranslationError as exc:
                                 last_exc = exc
+                                failed_until[failed_key] = time.perf_counter() + 15.0
                                 _logger.warning("文本块翻译失败，已跳过：%r（%s）", block.text, exc)
                                 continue
+                            failed_until.pop(failed_key, None)
                             if not cached:
                                 all_cached = False
                             results.append((block, translated))

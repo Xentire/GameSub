@@ -81,11 +81,16 @@ class TextBlockTests(unittest.TestCase):
             "Skip",
             "Config",
             "FPS 135 179 349|0200",
+            "FPS200↓167↑2461",
+            "FPS 199 ↓94 ↑4571T",
+            "Discord",
+            "ESC",
             "System Settings Help Skip Already Read Text[off](M)",
         ):
             self.assertTrue(is_ui_noise(noise), noise)
         self.assertFalse(is_ui_noise("Start"))
         self.assertFalse(is_ui_noise("G-Geez!"))
+        self.assertFalse(is_ui_noise("FPS game"))
 
         items = [
             item("ConfigAutoSkip", 336, 508, 537, 542),
@@ -116,6 +121,28 @@ class TextBlockTests(unittest.TestCase):
         ]
         blocks = extract_text_blocks(items, frame_size=(1280, 720))
         self.assertEqual([b.text for b in blocks], ["HP 100/100", "Day 12 Spring"])
+
+    def test_filters_fps_discord_and_mixed_chinese_from_real_screenshot(self):
+        items = [
+            item("FPS200↓167↑2461", 1719, 2, 1878, 19),
+            item("ESC（取消）", 218, 57, 274, 77),
+            item("第5级挑战案，级别1，回合5", 1747, 216, 1865, 233),
+            item("Cursed Soul", 896, 378, 1026, 409),
+            item("Souls beyond saving, even in Hell.", 578, 444, 934, 476),
+            item("In exchange for power, your soul is eaten away.", 577, 565, 1074, 600),
+            item("OK", 939, 706, 983, 744),
+            item("Discord", 1650, 900, 1740, 930),
+        ]
+        blocks = extract_text_blocks(items, frame_size=(1920, 1080))
+        self.assertEqual(
+            [b.text for b in blocks],
+            [
+                "Cursed Soul",
+                "Souls beyond saving, even in Hell.",
+                "In exchange for power, your soul is eaten away.",
+                "OK",
+            ],
+        )
 
     def test_full_frame_busy_scene_splits_every_text_independently(self):
         # 全屏扫描：HUD、任务提示、画面中间旁白、道具说明、菜单项全部各自成块

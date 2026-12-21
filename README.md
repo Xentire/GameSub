@@ -10,7 +10,7 @@
 - **自动避让**：每帧 OCR 拿到画面所有文字框，每个中文译文框都会避开原文字幕、其他英文文本、HUD 以及已经放置的其他译文框
 - **多引擎兼容**：本地 Ollama 小模型，或 DeepSeek / 通义千问 Qwen / OpenAI（及任意 OpenAI 兼容接口）/ Anthropic Claude
 - **默认关闭深度思考**：实时字幕优先速度。支持「关闭 / 自动 / 开启」三档思考模式，兼顾速度与翻译质量
-- **UI 噪声过滤**：自动忽略 `FPS ...`、`ConfigAutoSkip`、`Auto`、`Skip`、`System Settings Help ...` 等游戏边框/按钮文字，不浪费翻译也不遮挡画面
+- **UI 噪声过滤**：自动忽略 `FPS ...`（含帧率箭头/数字）、`Discord`、`ESC`、`ConfigAutoSkip`、`Auto`、`Skip`、`System Settings Help ...` 等游戏边框/按钮/平台叠加文字，不浪费翻译也不遮挡画面；翻译失败的文本块会短暂跳过重试，避免每帧卡在同一处
 - **译文语言校验**：模型输出若仍是英文（英译英）会自动用更严格的提示词重试；选择「自动」思考模式时还会在失败后开启思考再试一次
 - 纯屏幕捕获 + 置顶覆盖层，不注入游戏、不读内存、不改游戏文件
 - 本地 OCR（RapidOCR / PP-OCR，ONNX Runtime CPU）
