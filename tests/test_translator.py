@@ -942,6 +942,66 @@ class TermCacheTests(unittest.TestCase):
             matches = cache.match_terms("en|zh-CN", "Nobunaga Oda met his allies.")
             self.assertEqual(matches, [("Nobunaga Oda", "织田信长")])
 
+    def test_pinned_entries_survive_lru_and_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            cache = TermCache(path=path, max_size=20)
+            cache.put("en|zh-CN", "Important", "重要译文")
+            self.assertTrue(cache.set_pinned("en|zh-CN", "important", True))
+            self.assertFalse(cache.set_pinned("en|zh-CN", "missing", True))
+            for i in range(25):
+                cache.put("en|zh-CN", f"Name{i}", f"名字{i}")
+            # 锁定条目不占未锁定上限，也不会被 LRU 淘汰
+            self.assertEqual(cache.get("en|zh-CN", "Important"), "重要译文")
+            self.assertEqual(cache.pinned_count(), 1)
+            self.assertEqual(len(cache.entries()), 21)
+            self.assertIsNone(cache.get("en|zh-CN", "Name0"))
+            self.assertEqual(cache.get("en|zh-CN", "Name24"), "名字24")
+
+            reloaded = TermCache(path=path, max_size=20)
+            self.assertEqual(reloaded.get("en|zh-CN", "Important"), "重要译文")
+            pinned_entries = [e for e in reloaded.entries() if e["pinned"]]
+            self.assertEqual(len(pinned_entries), 1)
+            self.assertEqual(pinned_entries[0]["source"], "Important")
+
+            # 清空缓存默认保留锁定条目
+            reloaded.clear()
+            self.assertEqual(reloaded.get("en|zh-CN", "Important"), "重要译文")
+            self.assertEqual(len(reloaded), 1)
+            # 显式 keep_pinned=False 才全部清空
+            reloaded.clear(keep_pinned=False)
+            self.assertEqual(len(reloaded), 0)
+
+    def test_set_max_size_evicts_only_unpinned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            cache = TermCache(path=path, max_size=50)
+            cache.put("en|zh-CN", "Keep", "保留")
+            cache.set_pinned("en|zh-CN", "Keep", True)
+            for i in range(30):
+                cache.put("en|zh-CN", f"Item{i}", f"条目{i}")
+            cache.set_max_size(20)
+            self.assertEqual(cache.get("en|zh-CN", "Keep"), "保留")
+            self.assertEqual(len(cache.entries()), 21)
+            self.assertIsNone(cache.get("en|zh-CN", "Item9"))
+            self.assertEqual(cache.get("en|zh-CN", "Item10"), "条目10")
+            self.assertEqual(cache.get("en|zh-CN", "Item29"), "条目29")
+
+    def test_pinned_entry_not_overwritten_by_background_and_put_keeps_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = TermCache(path=Path(tmp) / "c.json")
+            cache.put("en|zh-CN", "Nobunaga", "信长")
+            cache.set_pinned("en|zh-CN", "Nobunaga", True)
+            # 后台异步翻译不应覆盖用户锁定的条目
+            cache.put_async("en|zh-CN", "Nobunaga", "错误译文")
+            self.assertTrue(cache.flush(2.0))
+            self.assertEqual(cache.get("en|zh-CN", "Nobunaga"), "信长")
+            # 手动编辑译文时保留锁定状态
+            cache.put("en|zh-CN", "Nobunaga", "织田信长")
+            self.assertEqual(cache.get("en|zh-CN", "Nobunaga"), "织田信长")
+            self.assertEqual(cache.pinned_count(), 1)
+            cache.close()
+
     def test_entries_and_remove(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "c.json"

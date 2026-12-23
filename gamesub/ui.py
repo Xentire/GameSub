@@ -110,7 +110,7 @@ class TermCacheDialog(QDialog):
         self.term_cache = term_cache
         self._current_prefix = current_prefix
         self._on_changed = on_changed
-        self._all_entries: list[dict[str, str]] = []
+        self._all_entries: list[dict[str, object]] = []
         self.setWindowTitle("常用句/术语缓存")
         self.resize(820, 560)
         self.setModal(True)
@@ -135,7 +135,8 @@ class TermCacheDialog(QDialog):
 
         scope_text = _format_cache_scope(self._current_prefix)
         hint = QLabel(
-            f"当前范围：{scope_text}。双击「译文」单元格即可修改，改完点「保存修改」立即生效："
+            f"当前范围：{scope_text}。双击「译文」单元格即可修改，改完点「保存修改」立即生效；"
+            "勾选「锁定」的条目不会被 LRU 自动淘汰，也不会被「清空缓存」清掉。"
             "精确相同的文本会直接使用你改后的译文（AI / 翻译 API 通道都生效）；"
             "AI 长句中出现已缓存的单词/人名术语时也会作为译名参考。"
         )
@@ -143,8 +144,8 @@ class TermCacheDialog(QDialog):
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["范围（模型/通道）", "原文", "译文（双击修改）"])
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["锁定", "范围（模型/通道）", "原文", "译文（双击修改）"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(
             QAbstractItemView.EditTrigger.DoubleClicked
@@ -154,8 +155,9 @@ class TermCacheDialog(QDialog):
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.table, 1)
 
         buttons = QHBoxLayout()
@@ -192,30 +194,49 @@ class TermCacheDialog(QDialog):
         for entry in self._all_entries:
             if only_current and entry["prefix"] != self._current_prefix:
                 continue
-            if query and query not in entry["source"].casefold() and query not in entry["translation"].casefold():
+            if query and query not in str(entry["source"]).casefold() and query not in str(entry["translation"]).casefold():
                 continue
             rows.append(entry)
 
         self.table.setRowCount(0)
         for row, entry in enumerate(rows):
             self.table.insertRow(row)
-            scope_item = QTableWidgetItem(_format_cache_scope(entry["prefix"]))
-            scope_item.setToolTip(entry["prefix"])
+            pin_item = QTableWidgetItem("")
+            pin_item.setFlags(
+                (pin_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                & ~Qt.ItemFlag.ItemIsEditable
+            )
+            pinned = bool(entry.get("pinned"))
+            pin_item.setCheckState(
+                Qt.CheckState.Checked if pinned else Qt.CheckState.Unchecked
+            )
+            pin_item.setData(Qt.ItemDataRole.UserRole, pinned)
+            pin_item.setToolTip("勾选后该条目不会被 LRU 自动淘汰，也不会被「清空缓存」清掉。")
+            scope_item = QTableWidgetItem(_format_cache_scope(str(entry["prefix"])))
+            scope_item.setToolTip(str(entry["prefix"]))
             scope_item.setFlags(scope_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            source_item = QTableWidgetItem(entry["source"])
+            source_item = QTableWidgetItem(str(entry["source"]))
             source_item.setFlags(source_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             source_item.setData(Qt.ItemDataRole.UserRole, entry["prefix"])
             source_item.setData(Qt.ItemDataRole.UserRole + 1, entry["source"])
-            trans_item = QTableWidgetItem(entry["translation"])
+            trans_item = QTableWidgetItem(str(entry["translation"]))
             trans_item.setData(Qt.ItemDataRole.UserRole, entry["translation"])
-            self.table.setItem(row, 0, scope_item)
-            self.table.setItem(row, 1, source_item)
-            self.table.setItem(row, 2, trans_item)
+            self.table.setItem(row, 0, pin_item)
+            self.table.setItem(row, 1, scope_item)
+            self.table.setItem(row, 2, source_item)
+            self.table.setItem(row, 3, trans_item)
         self.table.resizeRowsToContents()
 
     def _add_row(self) -> None:
         row = self.table.rowCount()
         self.table.insertRow(row)
+        pin_item = QTableWidgetItem("")
+        pin_item.setFlags(
+            (pin_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            & ~Qt.ItemFlag.ItemIsEditable
+        )
+        pin_item.setCheckState(Qt.CheckState.Unchecked)
+        pin_item.setData(Qt.ItemDataRole.UserRole, False)
         scope_item = QTableWidgetItem(_format_cache_scope(self._current_prefix))
         scope_item.setToolTip(self._current_prefix)
         scope_item.setFlags(scope_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
@@ -223,10 +244,11 @@ class TermCacheDialog(QDialog):
         source_item.setData(Qt.ItemDataRole.UserRole, self._current_prefix)
         source_item.setData(Qt.ItemDataRole.UserRole + 1, "")
         trans_item = QTableWidgetItem("")
-        self.table.setItem(row, 0, scope_item)
-        self.table.setItem(row, 1, source_item)
-        self.table.setItem(row, 2, trans_item)
-        self.table.setCurrentCell(row, 1)
+        self.table.setItem(row, 0, pin_item)
+        self.table.setItem(row, 1, scope_item)
+        self.table.setItem(row, 2, source_item)
+        self.table.setItem(row, 3, trans_item)
+        self.table.setCurrentCell(row, 2)
         self.table.editItem(source_item)
 
     def _delete_selected(self) -> None:
@@ -237,13 +259,13 @@ class TermCacheDialog(QDialog):
         if QMessageBox.question(
             self,
             "删除缓存",
-            f"确定删除选中的 {len(rows)} 条缓存吗？删除后这些文本会重新请求翻译。",
+            f"确定删除选中的 {len(rows)} 条缓存吗？删除后这些文本会重新请求翻译（锁定条目也会被删除）。",
         ) != QMessageBox.StandardButton.Yes:
             return
         removed = 0
         self.term_cache.flush(2.0)
         for row in rows:
-            source_item = self.table.item(row, 1)
+            source_item = self.table.item(row, 2)
             if source_item is None:
                 continue
             prefix = source_item.data(Qt.ItemDataRole.UserRole) or self._current_prefix
@@ -255,11 +277,14 @@ class TermCacheDialog(QDialog):
         self._reload()
 
     def _save(self) -> None:
-        updates: list[tuple[str, str, str]] = []
+        translation_updates: list[tuple[str, str, str]] = []
+        pin_updates: list[tuple[str, str, bool]] = []
+        changed_rows: set[int] = set()
         for row in range(self.table.rowCount()):
-            source_item = self.table.item(row, 1)
-            trans_item = self.table.item(row, 2)
-            if source_item is None or trans_item is None:
+            pin_item = self.table.item(row, 0)
+            source_item = self.table.item(row, 2)
+            trans_item = self.table.item(row, 3)
+            if pin_item is None or source_item is None or trans_item is None:
                 continue
             prefix = source_item.data(Qt.ItemDataRole.UserRole) or self._current_prefix
             source = source_item.text().strip()
@@ -270,22 +295,30 @@ class TermCacheDialog(QDialog):
                 QMessageBox.warning(
                     self, "保存失败", f"第 {row + 1} 行的原文或译文为空，请补全后再保存。"
                 )
-                self.table.setCurrentCell(row, 1 if not source else 2)
+                self.table.setCurrentCell(row, 2 if not source else 3)
                 return
             original = trans_item.data(Qt.ItemDataRole.UserRole)
             if original is None or translation != original:
-                updates.append((prefix, source, translation))
-        if not updates:
+                translation_updates.append((prefix, source, translation))
+                changed_rows.add(row)
+            original_pinned = bool(pin_item.data(Qt.ItemDataRole.UserRole))
+            new_pinned = pin_item.checkState() == Qt.CheckState.Checked
+            if new_pinned != original_pinned:
+                pin_updates.append((prefix, source, new_pinned))
+                changed_rows.add(row)
+        if not translation_updates and not pin_updates:
             QMessageBox.information(self, "保存修改", "没有需要保存的修改。")
             return
         # 先等待后台异步队列落盘，避免旧的异步写入覆盖刚编辑的译文
         self.term_cache.flush(2.0)
-        for prefix, source, translation in updates:
+        for prefix, source, translation in translation_updates:
             self.term_cache.put(prefix, source, translation)
+        for prefix, source, pinned in pin_updates:
+            self.term_cache.set_pinned(prefix, source, pinned)
         if callable(self._on_changed):
             self._on_changed()
         self._reload()
-        QMessageBox.information(self, "保存修改", f"已保存 {len(updates)} 条修改。")
+        QMessageBox.information(self, "保存修改", f"已保存 {len(changed_rows)} 条修改。")
 
 
 class MainWindow(QMainWindow):
@@ -510,13 +543,22 @@ class MainWindow(QMainWindow):
         self.term_cache_label.setObjectName("subtitleLabel")
         self.view_term_cache_btn = QPushButton("查看/编辑")
         self.view_term_cache_btn.setFixedWidth(84)
-        self.view_term_cache_btn.setToolTip("查看缓存内容，修改不准确的译文，或新增自定义条目。")
+        self.view_term_cache_btn.setToolTip("查看缓存内容，修改译文，勾选锁定条目或新增自定义条目。")
         self.clear_term_cache_btn = QPushButton("清空缓存")
         self.clear_term_cache_btn.setFixedWidth(76)
+        self.clear_term_cache_btn.setToolTip("清空未锁定的缓存条目；已勾选「锁定」的条目会保留。")
         cache_status_layout.addWidget(self.term_cache_label, 1)
         cache_status_layout.addWidget(self.view_term_cache_btn)
         cache_status_layout.addWidget(self.clear_term_cache_btn)
         self._cache_form.addRow("", cache_status_row)
+
+        self.term_cache_max_slider, self.term_cache_max_label = self._slider_row(
+            self._cache_form, "缓存上限", 20, 2000, 300, " 条", step=20
+        )
+        self.term_cache_max_slider.setToolTip(
+            "只限制未锁定条目的数量，超出后按 LRU 淘汰最久未使用的未锁定条目；"
+            "锁定条目不计入上限，也不会被自动清理。默认 300 条足够日常使用，不会拖慢程序。"
+        )
 
         self.context_check = QCheckBox("启用上下文翻译（仅 AI 通道：结合最近几句对话按语境翻译）")
         self.context_check.setToolTip(
@@ -530,7 +572,8 @@ class MainWindow(QMainWindow):
         self._context_turns_row = self.context_turns_slider.parentWidget()
         cache_hint = QLabel(
             "常用句缓存由后台线程异步写入，不影响当前译文显示；按通道/模型隔离。"
-            "发现错译可点「查看/编辑」直接修改或「清空缓存」重新学习。"
+            "超出「缓存上限」时按 LRU 淘汰最久未使用的未锁定条目；在「查看/编辑」里勾选「锁定」的条目不会被自动清理。"
+            "「清空缓存」只清空未锁定条目。"
             "上下文仅对 AI 通道生效（混合通道中走 AI 的句子生效），关闭后每次只翻译当前句。"
         )
         cache_hint.setObjectName("subtitleLabel")
@@ -667,6 +710,7 @@ class MainWindow(QMainWindow):
         self.context_check.toggled.connect(self._on_context_toggled)
         self.clear_term_cache_btn.clicked.connect(self._clear_term_cache)
         self.view_term_cache_btn.clicked.connect(self._open_term_cache_dialog)
+        self.term_cache_max_slider.valueChanged.connect(self._on_term_cache_limit_changed)
         self.mode_combo.currentIndexChanged.connect(self._on_style_changed)
         self.scan_combo.currentIndexChanged.connect(self._on_style_changed)
         self.thinking_combo.currentIndexChanged.connect(self._on_style_changed)
@@ -726,6 +770,7 @@ class MainWindow(QMainWindow):
         self.api_qps_slider.setValue(int(round(cfg.api_qps)))
         self.hybrid_threshold_slider.setValue(int(cfg.hybrid_threshold))
         self.term_cache_check.setChecked(bool(cfg.term_cache_enabled))
+        self.term_cache_max_slider.setValue(int(cfg.term_cache_max_entries))
         self.context_check.setChecked(bool(cfg.context_enabled))
         self.context_turns_slider.setValue(int(cfg.context_turns))
         if str(cfg.api_provider or "tencent") == "baidu":
@@ -858,8 +903,14 @@ class MainWindow(QMainWindow):
 
     def _sync_term_cache_fields(self) -> None:
         count = len(self.term_cache)
-        self.term_cache_label.setText(f"已缓存 {count} 条常用句/术语")
-        self.clear_term_cache_btn.setEnabled(count > 0 and self.term_cache_check.isChecked())
+        pinned = self.term_cache.pinned_count()
+        if pinned:
+            self.term_cache_label.setText(f"已缓存 {count} 条（锁定 {pinned}）")
+        else:
+            self.term_cache_label.setText(f"已缓存 {count} 条常用句/术语")
+        self.clear_term_cache_btn.setEnabled(
+            count - pinned > 0 and self.term_cache_check.isChecked()
+        )
         self.view_term_cache_btn.setEnabled(True)
 
     def _on_term_cache_toggled(self, *_args) -> None:
@@ -870,11 +921,22 @@ class MainWindow(QMainWindow):
         self._sync_context_fields()
         self._on_style_changed()
 
+    def _on_term_cache_limit_changed(self, value: int) -> None:
+        if getattr(self, "_loading", False):
+            return
+        self.term_cache.set_max_size(int(value))
+        self._sync_term_cache_fields()
+        self._on_style_changed()
+
     def _clear_term_cache(self) -> None:
         self.term_cache.clear()
+        kept = len(self.term_cache)
         self.cache.clear()
         self._sync_term_cache_fields()
-        self._update_detail("常用句缓存已清空。")
+        if kept:
+            self._update_detail(f"已清空未锁定缓存，保留 {kept} 条锁定条目。")
+        else:
+            self._update_detail("常用句缓存已清空。")
 
     def _on_term_cache_edited(self) -> None:
         # 修改/删除缓存后清空内存中的整句 LRU，避免继续返回旧译文
@@ -932,6 +994,7 @@ class MainWindow(QMainWindow):
         cfg.hybrid_threshold = int(self.hybrid_threshold_slider.value())
         cfg.hybrid_short_route = str(self.hybrid_route_combo.currentData() or "api")
         cfg.term_cache_enabled = bool(self.term_cache_check.isChecked())
+        cfg.term_cache_max_entries = int(self.term_cache_max_slider.value())
         cfg.context_enabled = bool(self.context_check.isChecked())
         cfg.context_turns = int(self.context_turns_slider.value())
         engine = str(self.engine_combo.currentData() or "ollama")
@@ -1073,6 +1136,7 @@ class MainWindow(QMainWindow):
             self.hybrid_route_combo,
             self.hybrid_threshold_slider,
             self.term_cache_check,
+            self.term_cache_max_slider,
             self.clear_term_cache_btn,
             self.context_check,
             self.context_turns_slider,
@@ -1228,7 +1292,7 @@ class MainWindow(QMainWindow):
             f"OCR {float(payload.get('ocr_ms') or 0):.0f} ms · 翻译 {float(payload.get('trans_ms') or 0):.0f} ms"
             f"{'（缓存命中）' if payload.get('cached') else ''} · {channel_text}"
         )
-        self.term_cache_label.setText(f"已缓存 {len(self.term_cache)} 条常用句/术语")
+        self._sync_term_cache_fields()
 
     def _on_subtitle_cleared(self) -> None:
         self._last_translation = ""

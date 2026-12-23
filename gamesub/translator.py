@@ -323,10 +323,11 @@ class TermCache:
 
     def __init__(self, path: Path | None = None, max_size: int = 300) -> None:
         self.path = Path(path) if path is not None else term_cache_path()
-        self._max_size = max(20, int(max_size or 300))
+        self._max_size = min(2000, max(20, int(max_size or 300)))
         self._lock = threading.Lock()
         self._io_lock = threading.Lock()
-        self._data: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+        # 值格式：(原文, 译文, 是否锁定)；锁定条目不会被 LRU 自动淘汰
+        self._data: OrderedDict[tuple[str, str], tuple[str, str, bool]] = OrderedDict()
         self._queue: deque[tuple[str, str, str]] = deque()
         self._queue_cond = threading.Condition()
         self._idle_event = threading.Event()
@@ -345,7 +346,7 @@ class TermCache:
             return
         if not isinstance(raw, dict):
             return
-        loaded: list[tuple[tuple[str, str], tuple[str, str]]] = []
+        loaded: list[tuple[tuple[str, str], tuple[str, str, bool]]] = []
         for prefix, entries in raw.items():
             if not isinstance(entries, dict):
                 continue
@@ -353,23 +354,43 @@ class TermCache:
                 if isinstance(value, dict):
                     src = str(value.get("source") or key)
                     dst = str(value.get("translation") or "")
+                    pinned = bool(value.get("pinned"))
                 else:
                     src = str(key)
                     dst = str(value or "")
+                    pinned = False
                 if not key or not dst:
                     continue
-                loaded.append(((str(prefix), str(key)), (src, dst)))
-        # 超出上限时保留文件靠后的条目（最近使用的）
-        for key, value in loaded[-self._max_size :]:
+                loaded.append(((str(prefix), str(key)), (src, dst, pinned)))
+        # 超出上限时只淘汰未锁定条目中最早的；锁定条目全部保留
+        unpinned_count = sum(1 for _, (_, _, pinned) in loaded if not pinned)
+        drop = max(0, unpinned_count - self._max_size)
+        for key, value in loaded:
+            if not value[2] and drop > 0:
+                drop -= 1
+                continue
             self._data[key] = value
 
-    def _build_payload_locked(self) -> dict[str, dict[str, dict[str, str]]]:
-        payload: dict[str, dict[str, dict[str, str]]] = {}
-        for (prefix, key), (src, dst) in self._data.items():
-            payload.setdefault(prefix, {})[key] = {"source": src, "translation": dst}
+    def _evict_locked(self) -> bool:
+        """按 LRU 淘汰未锁定条目，使未锁定条目数不超过上限；锁定条目永不自动清理。"""
+        unpinned_keys = [key for key, value in self._data.items() if not value[2]]
+        overflow = len(unpinned_keys) - self._max_size
+        if overflow <= 0:
+            return False
+        for key in unpinned_keys[:overflow]:
+            self._data.pop(key, None)
+        return True
+
+    def _build_payload_locked(self) -> dict[str, dict[str, dict[str, object]]]:
+        payload: dict[str, dict[str, dict[str, object]]] = {}
+        for (prefix, key), (src, dst, pinned) in self._data.items():
+            entry: dict[str, object] = {"source": src, "translation": dst}
+            if pinned:
+                entry["pinned"] = True
+            payload.setdefault(prefix, {})[key] = entry
         return payload
 
-    def _write_payload(self, payload: dict[str, dict[str, dict[str, str]]]) -> None:
+    def _write_payload(self, payload: dict[str, dict[str, dict[str, object]]]) -> None:
         tmp = self.path.with_name(self.path.name + ".tmp")
         with self._io_lock:
             try:
@@ -391,7 +412,7 @@ class TermCache:
                 self._data.move_to_end(key)
             return value[1] if value is not None else None
 
-    def entries(self) -> list[dict[str, str]]:
+    def entries(self) -> list[dict[str, object]]:
         """返回当前所有缓存条目的快照（供查看/编辑窗口使用）。"""
         with self._lock:
             return [
@@ -400,12 +421,13 @@ class TermCache:
                     "key": key,
                     "source": src,
                     "translation": dst,
+                    "pinned": pinned,
                 }
-                for (prefix, key), (src, dst) in self._data.items()
+                for (prefix, key), (src, dst, pinned) in self._data.items()
             ]
 
     def remove(self, prefix: str, text: str) -> bool:
-        """删除单条缓存并立即落盘。"""
+        """删除单条缓存并立即落盘（显式删除，锁定条目也会删除）。"""
         key = self._key(prefix, text)
         with self._lock:
             existed = self._data.pop(key, None) is not None
@@ -413,6 +435,37 @@ class TermCache:
         if payload is not None:
             self._write_payload(payload)
         return existed
+
+    def set_pinned(self, prefix: str, text: str, pinned: bool) -> bool:
+        """设置/取消条目的“锁定”状态：锁定条目不会被 LRU 淘汰，也不会被清空缓存清掉。"""
+        key = self._key(prefix, text)
+        with self._lock:
+            value = self._data.get(key)
+            if value is None:
+                return False
+            pinned = bool(pinned)
+            self._data[key] = (value[0], value[1], pinned)
+            self._data.move_to_end(key)
+            if not pinned:
+                self._evict_locked()
+            payload = self._build_payload_locked()
+        self._write_payload(payload)
+        return True
+
+    def set_max_size(self, max_size: int) -> None:
+        """调整未锁定条目的最大数量（锁定条目不计入上限）。"""
+        new_size = min(2000, max(20, int(max_size or 300)))
+        with self._lock:
+            if new_size == self._max_size:
+                return
+            self._max_size = new_size
+            self._evict_locked()
+            payload = self._build_payload_locked()
+        self._write_payload(payload)
+
+    def pinned_count(self) -> int:
+        with self._lock:
+            return sum(1 for value in self._data.values() if value[2])
 
     def put(self, prefix: str, text: str, translation: str) -> None:
         source = " ".join(str(text or "").split())
@@ -423,10 +476,11 @@ class TermCache:
         if not key[1]:
             return
         with self._lock:
-            self._data[key] = (source, target)
+            existing = self._data.get(key)
+            pinned = existing[2] if existing is not None else False
+            self._data[key] = (source, target, pinned)
             self._data.move_to_end(key)
-            while len(self._data) > self._max_size:
-                self._data.popitem(last=False)
+            self._evict_locked()
             payload = self._build_payload_locked()
         self._write_payload(payload)
 
@@ -475,11 +529,15 @@ class TermCache:
                     key = self._key(prefix, source)
                     if not key[1]:
                         continue
-                    self._data[key] = (source, target)
+                    existing = self._data.get(key)
+                    if existing is not None and existing[2]:
+                        # 用户锁定的条目不允许被后台自动翻译覆盖
+                        continue
+                    self._data[key] = (source, target, False)
                     self._data.move_to_end(key)
                     changed = True
-                while len(self._data) > self._max_size:
-                    self._data.popitem(last=False)
+                if changed:
+                    self._evict_locked()
                 payload = self._build_payload_locked() if changed else None
             if payload is not None:
                 self._write_payload(payload)
@@ -507,7 +565,7 @@ class TermCache:
         with self._lock:
             items = list(self._data.items())
         matches: list[tuple[str, str]] = []
-        for (entry_prefix, _key), (src, dst) in items:
+        for (entry_prefix, _key), (src, dst, _pinned) in items:
             if entry_prefix != prefix:
                 continue
             if not _looks_like_glossary_term(src):
@@ -517,13 +575,18 @@ class TermCache:
         matches.sort(key=lambda pair: len(pair[0]), reverse=True)
         return matches[:limit]
 
-    def clear(self) -> None:
+    def clear(self, *, keep_pinned: bool = True) -> None:
+        """清空缓存；默认保留锁定条目，只有显式 keep_pinned=False 才全部清空。"""
         self.flush(1.0)
         with self._queue_cond:
             self._queue.clear()
             self._idle_event.set()
         with self._lock:
-            self._data.clear()
+            if keep_pinned:
+                for key in [k for k, value in self._data.items() if not value[2]]:
+                    self._data.pop(key, None)
+            else:
+                self._data.clear()
             payload = self._build_payload_locked()
         self._write_payload(payload)
 
