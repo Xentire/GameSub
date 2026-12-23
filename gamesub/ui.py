@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -30,7 +32,18 @@ from . import version, windows
 from .config import AppConfig
 from .overlay import SubtitleOverlayManager
 from .pipeline import PipelineWorker
-from .providers import PROVIDER_ORDER, PROVIDER_PRESETS, missing_key_hint, provider_preset, resolve_api_key
+from .providers import (
+    API_PROVIDER_ORDER,
+    API_PROVIDER_PRESETS,
+    PROVIDER_ORDER,
+    PROVIDER_PRESETS,
+    api_provider_preset,
+    missing_api_credentials_hint,
+    missing_key_hint,
+    provider_preset,
+    resolve_api_credentials,
+    resolve_api_key,
+)
 from .theme import STYLESHEET
 from .translator import LANGUAGE_CHOICES, TranslationCache, TranslationService
 
@@ -97,19 +110,29 @@ class MainWindow(QMainWindow):
         central = QWidget()
         central.setObjectName("central")
         self.setCentralWidget(central)
-        root = QVBoxLayout(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(scroll)
+        content = QWidget()
+        content.setObjectName("scrollContent")
+        scroll.setWidget(content)
+        root = QVBoxLayout(content)
         root.setContentsMargins(18, 14, 18, 14)
         root.setSpacing(10)
 
         title = QLabel("GameSub 游戏实时字幕")
         title.setObjectName("titleLabel")
         root.addWidget(title)
-        subtitle = QLabel("本地 OCR + 本地小模型翻译，扫描整个画面文本并在旁边显示中文 · F8 开关")
+        subtitle = QLabel("本地 OCR + AI 模型 / 腾讯云·百度翻译 API，扫描整个画面文本并在旁边显示中文 · F8 开关")
         subtitle.setObjectName("subtitleLabel")
         root.addWidget(subtitle)
 
-        # ---- 目标窗口与模型
-        target_group = QGroupBox("目标窗口与模型")
+        # ---- 目标窗口与翻译通道
+        target_group = QGroupBox("目标窗口与翻译通道")
         target_form = QFormLayout(target_group)
         target_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         target_form.setHorizontalSpacing(10)
@@ -126,6 +149,26 @@ class MainWindow(QMainWindow):
         window_layout.addWidget(self.window_combo, 1)
         window_layout.addWidget(self.refresh_windows_btn)
         target_form.addRow("目标窗口", window_row)
+
+        self.channel_combo = QComboBox()
+        self.channel_combo.addItem("AI 模型：本地小模型 / 云端 LLM", "ai")
+        self.channel_combo.addItem("机器翻译 API：腾讯云 / 百度（快、省显存）", "api")
+        self.channel_combo.addItem("混合：按句长自动选择 AI / 翻译 API", "hybrid")
+        self.channel_combo.setToolTip(
+            "AI：只调用 AI 模型（Ollama / DeepSeek / Qwen / OpenAI / Claude）。\n"
+            "机器翻译 API：只调用腾讯云 TMT 或百度翻译，延迟低、不占显存、按字符计费。\n"
+            "混合：按句长在 AI 与翻译 API 之间自动选择，主通道失败时自动回退到另一通道。"
+        )
+        target_form.addRow("翻译通道", self.channel_combo)
+        root.addWidget(target_group)
+
+        # ---- AI 模型设置（AI / 混合通道使用）
+        ai_group = QGroupBox("AI 模型设置")
+        self.ai_group = ai_group
+        target_form = QFormLayout(ai_group)
+        target_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        target_form.setHorizontalSpacing(10)
+        target_form.setVerticalSpacing(8)
 
         self.engine_combo = QComboBox()
         for engine in PROVIDER_ORDER:
@@ -166,7 +209,64 @@ class MainWindow(QMainWindow):
             "Claude 默认不开启扩展思考。选择「自动」时仅在译文语言校验失败后才尝试开启。"
         )
         target_form.addRow("深度思考", self.thinking_combo)
-        root.addWidget(target_group)
+        root.addWidget(ai_group)
+
+        # ---- 机器翻译 API 设置（API / 混合通道使用）
+        api_group = QGroupBox("机器翻译 API 设置")
+        self.api_group = api_group
+        self._api_form = QFormLayout(api_group)
+        self._api_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self._api_form.setHorizontalSpacing(10)
+        self._api_form.setVerticalSpacing(8)
+
+        self.api_provider_combo = QComboBox()
+        for provider in API_PROVIDER_ORDER:
+            self.api_provider_combo.addItem(API_PROVIDER_PRESETS[provider].label, provider)
+        self._api_form.addRow("服务商", self.api_provider_combo)
+
+        self.api_id_label = QLabel("SecretId")
+        self.api_id_edit = QLineEdit()
+        self._api_form.addRow(self.api_id_label, self.api_id_edit)
+
+        self.api_key_label = QLabel("SecretKey")
+        self.api_key_edit = QLineEdit()
+        self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self._api_form.addRow(self.api_key_label, self.api_key_edit)
+
+        self.region_label = QLabel("Region")
+        self.region_edit = QLineEdit()
+        self.region_edit.setPlaceholderText("ap-guangzhou")
+        self._api_form.addRow(self.region_label, self.region_edit)
+
+        self.api_qps_slider, self.api_qps_label = self._slider_row(
+            self._api_form, "API QPS", 1, 20, 5, " 次/秒"
+        )
+        self.api_hint_label = QLabel("")
+        self.api_hint_label.setObjectName("subtitleLabel")
+        self.api_hint_label.setWordWrap(True)
+        self._api_form.addRow("", self.api_hint_label)
+        root.addWidget(api_group)
+
+        # ---- 混合路由（仅混合通道使用）
+        hybrid_group = QGroupBox("混合路由")
+        self.hybrid_group = hybrid_group
+        hybrid_form = QFormLayout(hybrid_group)
+        hybrid_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        hybrid_form.setHorizontalSpacing(10)
+        hybrid_form.setVerticalSpacing(8)
+
+        self.hybrid_route_combo = QComboBox()
+        self.hybrid_route_combo.addItem("短句走翻译 API，长句走 AI（推荐：短句稳、长句懂上下文）", "api")
+        self.hybrid_route_combo.addItem("短句走 AI，长句走翻译 API（长句更快）", "ai")
+        hybrid_form.addRow("路由方向", self.hybrid_route_combo)
+        self.hybrid_threshold_slider, self.hybrid_threshold_label = self._slider_row(
+            hybrid_form, "长度阈值", 4, 200, 24, " 字符", step=2
+        )
+        hybrid_hint = QLabel("不超过阈值的文本走「短句通道」，超过阈值的走另一通道；任一通道失败会自动回退到另一通道。")
+        hybrid_hint.setObjectName("subtitleLabel")
+        hybrid_hint.setWordWrap(True)
+        hybrid_form.addRow("", hybrid_hint)
+        root.addWidget(hybrid_group)
 
         # ---- 字幕与性能
         perf_group = QGroupBox("字幕识别与性能")
@@ -290,13 +390,24 @@ class MainWindow(QMainWindow):
         self.refresh_windows_btn.clicked.connect(self.refresh_windows)
         self.models_btn.clicked.connect(self._refresh_models)
         self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
+        self.channel_combo.currentIndexChanged.connect(self._on_channel_changed)
+        self.api_provider_combo.currentIndexChanged.connect(self._on_api_provider_changed)
+        self.hybrid_route_combo.currentIndexChanged.connect(self._on_style_changed)
         self.mode_combo.currentIndexChanged.connect(self._on_style_changed)
         self.scan_combo.currentIndexChanged.connect(self._on_style_changed)
         self.thinking_combo.currentIndexChanged.connect(self._on_style_changed)
         self.test_finished.connect(self._on_test_finished)
         self.models_fetched.connect(self._on_models_fetched)
         self.windows_refreshed.connect(self._on_windows_refreshed)
-        for slider in (self.band_slider, self.interval_slider, self.font_slider, self.opacity_slider, self.margin_slider):
+        for slider in (
+            self.band_slider,
+            self.interval_slider,
+            self.font_slider,
+            self.opacity_slider,
+            self.margin_slider,
+            self.api_qps_slider,
+            self.hybrid_threshold_slider,
+        ):
             slider.valueChanged.connect(self._on_style_changed)
         self.gpu_combo.currentIndexChanged.connect(self._on_style_changed)
         self.ctx_combo.currentIndexChanged.connect(self._on_style_changed)
@@ -305,6 +416,9 @@ class MainWindow(QMainWindow):
         self.model_combo.currentTextChanged.connect(self._on_style_changed)
         self.url_edit.editingFinished.connect(self._on_style_changed)
         self.key_edit.editingFinished.connect(self._on_style_changed)
+        self.api_id_edit.editingFinished.connect(self._on_style_changed)
+        self.api_key_edit.editingFinished.connect(self._on_style_changed)
+        self.region_edit.editingFinished.connect(self._on_style_changed)
         self.window_combo.currentIndexChanged.connect(self._on_style_changed)
 
     def _load_config_to_ui(self) -> None:
@@ -316,6 +430,9 @@ class MainWindow(QMainWindow):
 
     def _load_config_to_ui_inner(self) -> None:
         cfg = self.config
+        self._set_combo_data(self.channel_combo, cfg.channel_mode)
+        self._set_combo_data(self.api_provider_combo, cfg.api_provider)
+        self._set_combo_data(self.hybrid_route_combo, cfg.hybrid_short_route)
         self._set_combo_data(self.engine_combo, cfg.engine)
         self._set_combo_data(self.thinking_combo, cfg.thinking_mode)
         self._set_combo_data(self.mode_combo, cfg.subtitle_mode)
@@ -331,6 +448,15 @@ class MainWindow(QMainWindow):
         self.font_slider.setValue(int(cfg.font_size))
         self.opacity_slider.setValue(int(cfg.bg_opacity))
         self.margin_slider.setValue(int(round(cfg.bottom_margin * 100)))
+        self.api_qps_slider.setValue(int(round(cfg.api_qps)))
+        self.hybrid_threshold_slider.setValue(int(cfg.hybrid_threshold))
+        if str(cfg.api_provider or "tencent") == "baidu":
+            self.api_id_edit.setText(str(cfg.baidu_app_id or ""))
+            self.api_key_edit.setText(str(cfg.baidu_api_key or ""))
+        else:
+            self.api_id_edit.setText(str(cfg.tencent_secret_id or ""))
+            self.api_key_edit.setText(str(cfg.tencent_secret_key or ""))
+        self.region_edit.setText(str(cfg.tencent_region or "ap-guangzhou"))
         engine = str(cfg.engine or "ollama")
         preset = provider_preset(engine)
         if engine == "ollama":
@@ -343,6 +469,8 @@ class MainWindow(QMainWindow):
         self.key_edit.setText(configured_key)
         self._populate_model_choices(engine, cfg.model or preset.default_model)
         self._sync_engine_fields()
+        self._sync_api_fields()
+        self._sync_channel_fields()
         self._sync_scan_fields()
         self.overlay.apply_style(
             mode=cfg.subtitle_mode,
@@ -414,10 +542,66 @@ class MainWindow(QMainWindow):
         self._sync_engine_fields()
         self._save_from_ui()
 
+    def _sync_api_fields(self) -> None:
+        """按当前机器翻译服务商切换凭证字段文案、环境变量提示与 Region 行。"""
+        provider = str(self.api_provider_combo.currentData() or "tencent")
+        preset = api_provider_preset(provider)
+        self.api_id_label.setText(preset.id_label)
+        self.api_key_label.setText(preset.key_label)
+        self.api_id_edit.setPlaceholderText(
+            f"填写 {preset.id_label}，或留空读取环境变量 {' / '.join(preset.env_vars_id)}"
+        )
+        self.api_key_edit.setPlaceholderText(
+            f"填写 {preset.key_label}，或留空读取环境变量 {' / '.join(preset.env_vars_key)}"
+        )
+        self.api_hint_label.setText(preset.free_hint)
+        self._api_form.setRowVisible(self.region_edit, provider == "tencent")
+
+    def _sync_channel_fields(self) -> None:
+        """按当前翻译通道显示/隐藏 AI、机器翻译 API 与混合路由设置。"""
+        channel = str(self.channel_combo.currentData() or "ai")
+        use_ai = channel in {"ai", "hybrid"}
+        use_api = channel in {"api", "hybrid"}
+        self.ai_group.setVisible(use_ai)
+        self.api_group.setVisible(use_api)
+        self.hybrid_group.setVisible(channel == "hybrid")
+        self.models_btn.setVisible(use_ai)
+
+    def _on_channel_changed(self, *_args) -> None:
+        self._sync_channel_fields()
+        self._on_style_changed()
+
+    def _on_api_provider_changed(self, *_args) -> None:
+        provider = str(self.api_provider_combo.currentData() or "tencent")
+        if not getattr(self, "_loading", False):
+            if provider == "baidu":
+                self.api_id_edit.setText(str(self.config.baidu_app_id or ""))
+                self.api_key_edit.setText(str(self.config.baidu_api_key or ""))
+                self.api_qps_slider.setValue(1)
+            else:
+                self.api_id_edit.setText(str(self.config.tencent_secret_id or ""))
+                self.api_key_edit.setText(str(self.config.tencent_secret_key or ""))
+                self.api_qps_slider.setValue(5)
+        self._sync_api_fields()
+        self._save_from_ui()
+
     def _collect_config(self) -> AppConfig:
         cfg = replace(self.config)
         cfg.window_hwnd = int(self.window_combo.currentData() or 0)
         cfg.window_title = self.window_combo.currentText().strip() if cfg.window_hwnd else ""
+        cfg.channel_mode = str(self.channel_combo.currentData() or "ai")
+        provider = str(self.api_provider_combo.currentData() or "tencent")
+        cfg.api_provider = provider
+        cfg.tencent_region = self.region_edit.text().strip() or "ap-guangzhou"
+        if provider == "baidu":
+            cfg.baidu_app_id = self.api_id_edit.text().strip()
+            cfg.baidu_api_key = self.api_key_edit.text().strip()
+        else:
+            cfg.tencent_secret_id = self.api_id_edit.text().strip()
+            cfg.tencent_secret_key = self.api_key_edit.text().strip()
+        cfg.api_qps = float(self.api_qps_slider.value())
+        cfg.hybrid_threshold = int(self.hybrid_threshold_slider.value())
+        cfg.hybrid_short_route = str(self.hybrid_route_combo.currentData() or "api")
         engine = str(self.engine_combo.currentData() or "ollama")
         cfg.engine = engine
         cfg.subtitle_mode = str(self.mode_combo.currentData() or "bilingual")
@@ -548,6 +732,14 @@ class MainWindow(QMainWindow):
         for widget in (
             self.window_combo,
             self.refresh_windows_btn,
+            self.channel_combo,
+            self.api_provider_combo,
+            self.api_id_edit,
+            self.api_key_edit,
+            self.region_edit,
+            self.api_qps_slider,
+            self.hybrid_route_combo,
+            self.hybrid_threshold_slider,
             self.engine_combo,
             self.mode_combo,
             self.url_edit,
@@ -564,18 +756,49 @@ class MainWindow(QMainWindow):
         ):
             widget.setEnabled(enabled)
 
+    @staticmethod
+    def _channel_summary(cfg: AppConfig) -> str:
+        provider_label = api_provider_preset(cfg.api_provider).label
+        if cfg.channel_mode == "api":
+            return f"通道 翻译 API（{provider_label}）"
+        if cfg.channel_mode == "hybrid":
+            route = "短句 API / 长句 AI" if cfg.hybrid_short_route == "api" else "短句 AI / 长句 API"
+            return (
+                f"通道 混合（{route}，阈值 {cfg.hybrid_threshold} 字符；"
+                f"AI {cfg.model}；API {provider_label}）"
+            )
+        return f"通道 AI 模型 · 模型 {cfg.model}"
+
+    @staticmethod
+    def _validate_run_config(cfg: AppConfig) -> str | None:
+        """按当前通道检查所需配置，返回错误提示；全部通过返回 None。"""
+        channel = str(cfg.channel_mode or "ai")
+        if channel in {"ai", "hybrid"}:
+            if not cfg.model:
+                return "请填写或选择 AI 模型名称。"
+            if cfg.engine != "ollama" and provider_preset(cfg.engine).requires_key:
+                if not resolve_api_key(cfg.engine, cfg.openai_api_key, cfg.openai_base_url):
+                    return missing_key_hint(cfg.engine)
+        if channel in {"api", "hybrid"}:
+            provider = str(cfg.api_provider or "tencent")
+            app_id, secret = resolve_api_credentials(
+                provider,
+                cfg.baidu_app_id if provider == "baidu" else cfg.tencent_secret_id,
+                cfg.baidu_api_key if provider == "baidu" else cfg.tencent_secret_key,
+            )
+            if not app_id or not secret:
+                return missing_api_credentials_hint(provider)
+        return None
+
     def _start(self) -> None:
         cfg = self._collect_config()
         if not cfg.window_hwnd or not windows.is_window(cfg.window_hwnd):
             QMessageBox.warning(self, "GameSub", "请先选择目标游戏窗口（游戏需使用无边框窗口 / 窗口化模式）。")
             return
-        if not cfg.model:
-            QMessageBox.warning(self, "GameSub", "请填写或选择本地模型名称。")
+        problem = self._validate_run_config(cfg)
+        if problem:
+            QMessageBox.warning(self, "GameSub", problem)
             return
-        if cfg.engine != "ollama" and provider_preset(cfg.engine).requires_key:
-            if not resolve_api_key(cfg.engine, cfg.openai_api_key, cfg.openai_base_url):
-                QMessageBox.warning(self, "GameSub", missing_key_hint(cfg.engine))
-                return
         self.config = cfg
         self.config.save()
         self._active_config = cfg
@@ -707,12 +930,13 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ 测试翻译
     def _test_translate(self) -> None:
         cfg = self._collect_config()
-        if not cfg.model:
-            QMessageBox.warning(self, "GameSub", "请先填写模型名称。")
+        problem = self._validate_run_config(cfg)
+        if problem:
+            QMessageBox.warning(self, "GameSub", problem)
             return
         self.test_btn.setEnabled(False)
         self.test_btn.setText("测试中…")
-        self._update_detail("正在加载模型并测试翻译（首次加载可能需要几秒）…")
+        self._update_detail("正在测试翻译（首次加载本地模型可能需要几秒）…")
 
         def run() -> None:
             try:
@@ -725,7 +949,7 @@ class MainWindow(QMainWindow):
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
                 message = (
                     f"测试成功：{SAMPLE_TEXT} → {output}\n"
-                    f"模型首次加载 {warm_s:.1f}s · 单句翻译 {elapsed_ms:.0f} ms · 模型 {cfg.model}"
+                    f"{self._channel_summary(cfg)} · 预热 {warm_s:.1f}s · 单句翻译 {elapsed_ms:.0f} ms"
                 )
             except Exception as exc:  # noqa: BLE001
                 message = f"测试失败：{exc}"

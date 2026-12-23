@@ -1,5 +1,9 @@
 STYLESHEET = """
-QMainWindow, QWidget#central { background: #15171c; }
+QMainWindow, QWidget#central, QWidget#scrollContent { background: #15171c; }
+QScrollArea { background: #15171c; border: none; }
+QScrollBar:vertical { background: #15171c; width: 8px; margin: 0; }
+QScrollBar::handle:vertical { background: #343c4c; border-radius: 4px; min-height: 30px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QLabel { color: #e6e8ee; font-size: 13px; }
 QLabel#titleLabel { font-size: 20px; font-weight: 700; color: #ffffff; }
 QLabel#subtitleLabel { color: #9aa3b2; font-size: 12px; }

@@ -120,3 +120,77 @@ def missing_key_hint(engine: str) -> str:
     preset = provider_preset(engine)
     env_hint = " 或设置环境变量 " + " / ".join(preset.env_vars) if preset.env_vars else ""
     return f"未配置 {preset.label} 的 API Key：请在界面填写{env_hint}。"
+
+
+# ---------------------------------------------------------------------- 机器翻译 API（腾讯云 TMT / 百度翻译）
+@dataclass(frozen=True, slots=True)
+class ApiProviderPreset:
+    """机器翻译 API 服务商预设（不是 LLM，按字符计费、延迟稳定）。"""
+
+    provider: str
+    label: str
+    id_label: str
+    key_label: str
+    env_vars_id: tuple[str, ...]
+    env_vars_key: tuple[str, ...]
+    free_hint: str
+
+
+API_PROVIDER_PRESETS: dict[str, ApiProviderPreset] = {
+    "tencent": ApiProviderPreset(
+        provider="tencent",
+        label="腾讯云机器翻译 TMT",
+        id_label="SecretId",
+        key_label="SecretKey",
+        env_vars_id=("TENCENTCLOUD_SECRET_ID", "TENCENT_SECRET_ID"),
+        env_vars_key=("TENCENTCLOUD_SECRET_KEY", "TENCENT_SECRET_KEY"),
+        free_hint="每月 500 万字符免费 · 默认 5 QPS · 单次 < 6000 字符",
+    ),
+    "baidu": ApiProviderPreset(
+        provider="baidu",
+        label="百度翻译开放平台",
+        id_label="AppID",
+        key_label="密钥",
+        env_vars_id=("BAIDU_TRANSLATE_APP_ID", "BAIDU_APP_ID"),
+        env_vars_key=("BAIDU_TRANSLATE_KEY", "BAIDU_TRANSLATE_SECRET_KEY"),
+        free_hint="未认证 5 万字符/月(QPS 1) · 个人认证 100 万字符/月(QPS 10) · 单次 1000/6000 字符",
+    ),
+}
+
+API_PROVIDER_ORDER: tuple[str, ...] = ("tencent", "baidu")
+
+
+def api_provider_preset(provider: str) -> ApiProviderPreset:
+    return API_PROVIDER_PRESETS.get(str(provider or "").casefold(), API_PROVIDER_PRESETS["tencent"])
+
+
+def resolve_api_credentials(provider: str, configured_id: str = "", configured_key: str = "") -> tuple[str, str]:
+    """解析机器翻译 API 凭证：界面/配置优先，其次环境变量。返回 (id, key)。"""
+    preset = api_provider_preset(provider)
+    app_id = str(configured_id or "").strip()
+    secret = str(configured_key or "").strip()
+    if app_id.casefold() in _PLACEHOLDER_KEYS:
+        app_id = ""
+    if secret.casefold() in _PLACEHOLDER_KEYS:
+        secret = ""
+    if not app_id:
+        for env_name in preset.env_vars_id:
+            value = os.environ.get(env_name, "").strip()
+            if value:
+                app_id = value
+                break
+    if not secret:
+        for env_name in preset.env_vars_key:
+            value = os.environ.get(env_name, "").strip()
+            if value:
+                secret = value
+                break
+    return app_id, secret
+
+
+def missing_api_credentials_hint(provider: str) -> str:
+    preset = api_provider_preset(provider)
+    return (
+        f"未配置 {preset.label} 的凭证：请在界面填写 {preset.id_label} 和 {preset.key_label}，"
+        f"或设置环境变量 {' / '.join(preset.env_vars_id)} 与 {' / '.join(preset.env_vars_key)}。"
+    )

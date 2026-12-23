@@ -243,13 +243,13 @@ class PipelineWorker(QThread):
             self.error_occurred.emit(f"OCR 初始化失败：{exc}")
             return
 
-        self.status_changed.emit("正在加载本地模型…")
+        self.status_changed.emit("正在初始化翻译器…")
         try:
             self._service = TranslationService(cfg, cache=self._cache)
             self._service.warmup()
         except Exception as exc:  # noqa: BLE001
-            _logger.exception("模型加载失败")
-            self.error_occurred.emit(f"模型加载失败：{exc}")
+            _logger.exception("翻译器初始化失败")
+            self.error_occurred.emit(f"翻译器初始化失败：{exc}")
             return
 
         try:

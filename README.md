@@ -1,6 +1,6 @@
 # GameSub 游戏实时字幕翻译
 
-一个给 PC 游戏用的实时屏幕文本翻译工具：抓取游戏窗口整个画面 → 本地 OCR 识别所有英文文本（字幕、菜单、HUD、任务提示、道具说明、画面中间的旁白等）→ 本地小模型或云端 API 翻译 → 在每段英文旁边叠加中文译文。
+一个给 PC 游戏用的实时屏幕文本翻译工具：抓取游戏窗口整个画面 → 本地 OCR 识别所有英文文本（字幕、菜单、HUD、任务提示、道具说明、画面中间的旁白等）→ 本地小模型、云端 AI 或腾讯云/百度机器翻译 API → 在每段英文旁边叠加中文译文。
 
 ![效果预览](docs/screenshot.png)
 
@@ -9,16 +9,56 @@
 - **多文本块 / 多浮层**：同一画面里的多行菜单、对话、画面中间旁白、分散 HUD 会各自成块、分别翻译，每个文本块一个独立中文浮层，不再全部挤在一个框里
 - **实时同步（扫描与翻译分离）**：扫描线程持续抓帧 + OCR，翻译在独立线程进行；文本一变化/消失就立刻让旧译文失效并清空覆盖层，翻译完成时若画面已变化则直接丢弃过期结果，避免“原文都消失了译文才刚出现”和旧译文盖住新字幕；缓存命中的文本（菜单、HUD 等）立即显示，不等模型
 - **自动避让**：每帧 OCR 拿到画面所有文字框，每个中文译文框都会避开原文字幕、其他英文文本、HUD 以及已经放置的其他译文框
-- **多引擎兼容**：本地 Ollama 小模型，或 DeepSeek / 通义千问 Qwen / OpenAI（及任意 OpenAI 兼容接口）/ Anthropic Claude
+- **三种翻译通道**：
+  - **AI 模型**：本地 Ollama 小模型，或 DeepSeek / 通义千问 Qwen / OpenAI（及任意 OpenAI 兼容接口）/ Anthropic Claude
+  - **机器翻译 API**：腾讯云机器翻译 TMT 或百度翻译开放平台，延迟低、不占显存、按字符计费，带 QPS 限流
+  - **混合**：按句长在 AI 与机器翻译 API 之间自动选择，主通道失败时自动回退到另一通道（结果也会分别缓存）
 - **默认关闭深度思考**：实时字幕优先速度。支持「关闭 / 自动 / 开启」三档思考模式，兼顾速度与翻译质量
 - **UI 噪声过滤**：自动忽略 `FPS ...`（含帧率箭头/数字）、`Discord`、`ESC`、`ConfigAutoSkip`、`Auto`、`Skip`、`System Settings Help ...` 等游戏边框/按钮/平台叠加文字，不浪费翻译也不遮挡画面；翻译失败的文本块会短暂跳过重试，避免每帧卡在同一处
-- **译文语言校验**：模型输出若仍是英文（英译英）会自动用更严格的提示词重试；选择「自动」思考模式时还会在失败后开启思考再试一次
+- **译文语言校验**：模型输出若仍是英文（英译英）会自动用更严格的提示词重试；机器翻译 API 的输出同样会校验目标语言；选择「自动」思考模式时还会在失败后开启思考再试一次
 - 纯屏幕捕获 + 置顶覆盖层，不注入游戏、不读内存、不改游戏文件
 - 本地 OCR（RapidOCR / PP-OCR，ONNX Runtime CPU）
 - 帧差门控、相似度去重、LRU 翻译缓存，同句字幕不重复请求模型
 - 全局热键 F8 开关；覆盖层鼠标穿透、不抢焦点、不进任务栏
 
-## 支持的翻译引擎
+## 三种翻译通道
+
+| 通道 | 配置值 | 行为 | 适用场景 |
+| --- | --- | --- | --- |
+| AI 模型 | `ai`（默认） | 只调用 AI 引擎（Ollama / DeepSeek / Qwen / OpenAI / Claude） | 想要角色语气、上下文、意译；本地免费或已有云端 Key |
+| 机器翻译 API | `api` | 只调用腾讯云 TMT 或百度翻译 | 不占显存、延迟稳定；菜单 / HUD / 字幕快速直译；本地跑游戏不想再占显存 |
+| 混合 | `hybrid` | 按句长阈值在 AI 与机器翻译 API 间路由；主通道失败自动回退到另一通道 | 想同时利用 API 的速度与 AI 的上下文能力 |
+
+### 混合路由怎么选方向
+
+混合通道有两个路由方向，可在界面「混合路由」里切换：
+
+| 路由方向 | 配置值 | 短句（≤ 阈值） | 长句（> 阈值） |
+| --- | --- | --- | --- |
+| 短句 API / 长句 AI（默认推荐） | `hybrid_short_route="api"` | 翻译 API | AI 模型 |
+| 短句 AI / 长句 API | `hybrid_short_route="ai"` | AI 模型 | 翻译 API |
+
+关于「句子越长，翻译 API 是否越快越准」：
+
+- **速度上确实如此，而且长句差距更明显**：机器翻译 API 的延迟基本恒定（约 0.1~0.3 s，主要受网络影响），而 AI 模型需要逐 token 生成译文，句子越长输出越长、延迟越高；本地小模型在长句上还可能出现重复或需要重试。所以如果只看速度，长句走 API 优势更大。
+- **准确性上要分情况**：短句（`Start`、`Continue`、`Settings`、`Quest updated` 等菜单 / HUD / 指令）机器翻译 API 非常稳，AI 小模型反而容易漏译或英译英；但长句剧情对话、俚语、角色语气、专有名词，AI 通常更懂上下文，机器翻译 API 容易直译或翻错语气。
+- 因此默认推荐「短句 API、长句 AI」；如果你更在意长句的响应速度（或者本地 AI 长句质量不理想），可以在界面把「路由方向」改成「短句走 AI，长句走翻译 API」，两种策略都只需要改一个下拉框，缓存也会按通道自动隔离。
+- 无论哪个方向，主通道失败（Key 失效、额度用完、QPS 超限、AI 服务未启动、译文语言校验失败等）都会自动回退到另一通道，并在两者都失败时给出两边的错误信息。
+
+### 机器翻译 API 服务商
+
+| 服务商 | 配置值 | 接口 | 凭证环境变量 | 免费额度 / 限制 |
+| --- | --- | --- | --- | --- |
+| 腾讯云机器翻译 TMT | `tencent` | `tmt.tencentcloudapi.com` `TextTranslate`（API 3.0，TC3-HMAC-SHA256 签名） | `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`（也兼容 `TENCENT_SECRET_ID` / `TENCENT_SECRET_KEY`） | 每月 500 万字符免费；默认 5 QPS；单次 < 6000 字符；超出后约 58 元 / 百万字符 |
+| 百度翻译开放平台 | `baidu` | `fanyi-api.baidu.com/api/trans/vip/translate`（MD5 签名） | `BAIDU_TRANSLATE_APP_ID` / `BAIDU_TRANSLATE_KEY`（也兼容 `BAIDU_APP_ID` / `BAIDU_TRANSLATE_SECRET_KEY`） | 未认证：5 万字符/月、1 QPS、单次 1000 字符；个人认证：100 万字符/月、10 QPS、单次 6000 字符；企业认证：200 万字符/月、100 QPS；超出约 49 元 / 百万字符 |
+
+- 不需要安装腾讯 / 百度 SDK，程序用 `requests` + 标准库签名直接调用，依赖不变。
+- 界面里填写凭证优先于环境变量；`config.json` 已加入 `.gitignore`，不会把 SecretKey / 密钥提交到 Git。更推荐用环境变量。
+- 百度未认证账号默认 1 QPS：界面切换到百度时会把「API QPS」默认设为 1，认证后可按实际额度调高；腾讯默认 5 QPS。QPS 设得高于实际额度会触发限流错误（腾讯 `RequestLimitExceeded`、百度 `54003`）。
+- 机器翻译 API 只请求一次并校验目标语言，不做同参数重试（避免浪费字符额度）；失败后该文本块会短暂冷却（15 秒）再重试。
+- 腾讯云 TMT 的 `Region` 默认 `ap-guangzhou`，可在界面或 `config.json` 的 `tencent_region` 修改（如 `ap-beijing`、`ap-shanghai`）。
+
+## 支持的 AI 翻译引擎
 
 | 引擎 | 默认 Base URL | 默认模型 | API Key 环境变量 | 关闭思考的方式 |
 | --- | --- | --- | --- | --- |
@@ -80,10 +120,13 @@ python -m venv .venv
 .\.venv\Scripts\python.exe run_gamesub.py
 ```
 
-1. 选择翻译引擎：Ollama 本地模型，或 DeepSeek / Qwen / OpenAI / Claude。
-2. 填写 API Key，或留空使用环境变量（例如 PowerShell 里先执行 `$env:DEEPSEEK_API_KEY="sk-..."`）。
-3. 选择目标游戏窗口和模型（可点「获取模型」拉取列表，也可以手动输入模型名）。
-4. 游戏用**无边框窗口 / 窗口化全屏**模式运行（独占全屏无法被抓帧，也无法显示置顶覆盖层）。
+1. 选择翻译通道：
+   - 「AI 模型」：选择引擎（Ollama 本地模型，或 DeepSeek / Qwen / OpenAI / Claude），填写 API Key 或留空使用环境变量（例如 PowerShell 里先执行 `$env:DEEPSEEK_API_KEY="sk-..."`）。
+   - 「机器翻译 API」：选择腾讯云 TMT 或百度翻译，填写 SecretId/SecretKey 或 AppID/密钥（也可留空使用环境变量），按账号额度设置 API QPS。
+   - 「混合」：同时配置 AI 与机器翻译 API，并选择「短句 API / 长句 AI」或「短句 AI / 长句 API」及长度阈值。
+2. 选择目标游戏窗口和模型（AI 通道可点「获取模型」拉取列表，也可以手动输入模型名）。
+3. 游戏用**无边框窗口 / 窗口化全屏**模式运行（独占全屏无法被抓帧，也无法显示置顶覆盖层）。
+4. 可先点「测试翻译」验证当前通道能否正常出中文译文。
 5. 点「开始字幕（F8）」或按 **F8** 开关；切到游戏窗口即可看到画面中英文文本旁的中文译文。
 
 ## 在线 API 自测
@@ -104,6 +147,18 @@ $env:OPENAI_API_KEY="sk-..."
 
 $env:ANTHROPIC_API_KEY="sk-ant-..."
 .\.venv\Scripts\python.exe scripts\api_smoke_test.py --engine claude --model claude-haiku-4-5
+
+# 机器翻译 API 通道
+$env:TENCENTCLOUD_SECRET_ID="AKID..."
+$env:TENCENTCLOUD_SECRET_KEY="..."
+.\.venv\Scripts\python.exe scripts\api_smoke_test.py --channel api --api-provider tencent
+
+$env:BAIDU_TRANSLATE_APP_ID="2024..."
+$env:BAIDU_TRANSLATE_KEY="..."
+.\.venv\Scripts\python.exe scripts\api_smoke_test.py --channel api --api-provider baidu --qps 1
+
+# 混合通道（AI + 翻译 API 同时配置）
+.\.venv\Scripts\python.exe scripts\api_smoke_test.py --channel hybrid --engine deepseek --api-provider tencent
 ```
 
 本机实测（DeepSeek `deepseek-flash`，GPU 环境与网络条件不同会有波动）：
@@ -150,12 +205,20 @@ $env:ANTHROPIC_API_KEY="sk-ant-..."
 
 | 配置 | 说明 | 默认 |
 | --- | --- | --- |
-| `engine` | `ollama` / `deepseek` / `qwen` / `openai` / `claude` | `ollama` |
+| `channel_mode` | 翻译通道：`ai` 仅 AI 模型；`api` 仅机器翻译 API；`hybrid` 按句长自动路由 | `ai` |
+| `engine` | AI 引擎：`ollama` / `deepseek` / `qwen` / `openai` / `claude` | `ollama` |
 | `openai_base_url` | 云端 API / 自定义兼容接口 Base URL；留空用引擎默认地址 | 空 |
-| `openai_api_key` | 云端 API Key（建议用环境变量，避免写进配置文件） | 空 |
+| `openai_api_key` | 云端 AI API Key（建议用环境变量，避免写进配置文件） | 空 |
 | `thinking_mode` | `off` 关闭思考（最快）；`auto` 校验失败再开；`on` 始终开启 | `off` |
 | `ollama_url` | Ollama 原生接口地址 | `http://127.0.0.1:11434` |
-| `model` | 模型名 | `qwen2.5:1.5b` |
+| `model` | AI 模型名 | `qwen2.5:1.5b` |
+| `api_provider` | 机器翻译服务商：`tencent` 腾讯云 TMT / `baidu` 百度翻译 | `tencent` |
+| `tencent_secret_id` / `tencent_secret_key` | 腾讯云 API 凭证（建议用环境变量） | 空 |
+| `tencent_region` | 腾讯云 TMT Region | `ap-guangzhou` |
+| `baidu_app_id` / `baidu_api_key` | 百度翻译 AppID / 密钥（建议用环境变量） | 空 |
+| `api_qps` | 机器翻译 API 每秒请求上限（百度未认证设 `1`，个人认证 `10`；腾讯默认 `5`） | `5` |
+| `hybrid_threshold` | 混合路由句长阈值（字符）：≤ 阈值走短句通道，> 阈值走另一通道 | `24` |
+| `hybrid_short_route` | 混合路由短句通道：`api` 短句 API / 长句 AI；`ai` 短句 AI / 长句 API | `api` |
 | `subtitle_mode` | `bilingual` 双语（保留原文，中文显示在旁边）；`replace` 仅中文盖住原字幕 | `bilingual` |
 | `scan_mode` | `full` 全屏扫描（字幕/菜单/画面中间文字）；`bottom` 仅底部字幕区（省 CPU） | `full` |
 | `source_language` / `target_language` | 源 / 目标语言 | `en` / `zh-CN` |
@@ -178,19 +241,19 @@ GameSub/
 ├── requirements.txt
 ├── gamesub/
 │   ├── config.py           配置数据类与 JSON 读写
-│   ├── providers.py        翻译引擎预设、默认地址、环境变量 Key 解析
+│   ├── providers.py        翻译引擎 / 机器翻译服务商预设、默认地址、环境变量凭证解析
 │   ├── windows.py          Win32：窗口枚举、客户区坐标、前台判断、全局热键
 │   ├── capture.py          抓帧：Windows Graphics Capture + PrintWindow 兜底
 │   ├── ocr.py              RapidOCR（PP-OCR ONNX）封装
 │   ├── subtitle.py         字幕行提取、文本块划分、外接框定位、噪声过滤、相似度判断
-│   ├── translator.py       Ollama / OpenAI 兼容 / DeepSeek / Qwen / Claude 翻译器 + LRU 缓存
+│   ├── translator.py       Ollama / OpenAI 兼容 / Claude / 腾讯云 TMT / 百度翻译 / 混合路由 + LRU 缓存
 │   ├── pipeline.py         后台线程：抓帧 → OCR → 翻译 → 信号（含原文字幕框与避让框）
 │   ├── overlay.py          置顶、鼠标穿透的字幕覆盖层 + 双语避让布局
-│   ├── ui.py               主界面
+│   ├── ui.py               主界面（翻译通道 / AI 引擎 / 机器翻译 API / 混合路由）
 │   └── theme.py            界面样式
 ├── scripts/
 │   ├── bench_model.py      翻译模型延迟/质量基准
-│   ├── api_smoke_test.py   在线 API 自测（DeepSeek/Qwen/OpenAI/Claude）
+│   ├── api_smoke_test.py   在线 API 自测（AI 厂商 + 腾讯云 / 百度翻译 + 混合通道）
 │   └── e2e_test.py         端到端自测（合成字幕窗口 → 抓帧 → OCR → 翻译 → Overlay）
 ├── docs/screenshot.png     效果预览
 └── tests/                  单元测试（字幕清洗、翻译器、多厂商接口、双语布局避让）
@@ -204,10 +267,11 @@ GameSub/
 - **窗口模式抓帧**：WGC 抓到的是包含标题栏的整个窗口（比客户区高约 30px），底部字幕区仍按比例取底部，不影响识别；Overlay 按客户区定位。
 - **高 DPI**：程序已按屏幕缩放把 Win32 物理像素换算成 Qt 逻辑像素；多显示器混合缩放（如 150% + 100%）时跨屏窗口可能有少量偏差。
 - **反作弊**：本工具不注入、不读内存，但部分带反作弊的竞技游戏可能把置顶覆盖层视为可疑，请自行评估。
-- **翻译质量**：1.5B 小模型对日常对话/任务提示够用，但俚语、专有名词可能翻错；可换 `qwen2.5:3b`、更大的本地模型，或切到 DeepSeek / Qwen / OpenAI / Claude 云端 API。
-- **云端 API**：需要网络并可能产生费用；延迟取决于服务商与网络环境。Key 请勿提交到 Git，`config.json` 已在 `.gitignore` 中；如使用环境变量则无需把 Key 写进任何文件。
-- **延迟**：全屏 OCR 热态约 0.4~1.2 秒（取决于画面文字数量），翻译约 0.2~0.4 秒/块（云端 DeepSeek 关闭思考实测）或 0.2~0.3 秒/块（本地 GPU 热态）；纯 CPU 本地推理约 1~3 秒。扫描与翻译已并行，且新场景出现时会立即移除旧译文，所以体感延迟主要由「OCR + 单句翻译」决定。
-- **游戏卡顿 / 显存占用**：本地小模型 `qwen2.5:1.5b` 运行约占 1.2~1.8 GB 显存（与上下文长度有关），小显存或核显设备上与游戏抢显存会导致掉帧；可在界面把「推理设备」改成「仅 CPU」、把「上下文长度」降到 512，或切到 DeepSeek 等云端 API。全屏 OCR 在画面持续动画时也会持续占用 CPU，可把 `config.json` 的 `ocr_threads` 降到 `2`、或把扫描范围改为「仅底部字幕区」。
+- **翻译质量**：1.5B 小模型对日常对话/任务提示够用，但俚语、专有名词可能翻错；可换 `qwen2.5:3b`、更大的本地模型，或切到 DeepSeek / Qwen / OpenAI / Claude 云端 API；也可以试「机器翻译 API」或「混合」通道。
+- **云端 API / 机器翻译 API**：需要网络并可能产生费用；延迟取决于服务商与网络环境。AI Key、腾讯 SecretKey、百度密钥请勿提交到 Git，`config.json` 已在 `.gitignore` 中；如使用环境变量则无需把 Key 写进任何文件。
+- **机器翻译 API 限制**：腾讯云 TMT 默认 5 QPS、单次 < 6000 字符；百度未认证 1 QPS、单次 1000 字符。多块文本串行翻译时受 QPS 限制可能排队，界面里可把 `api_qps` 调到账号实际额度；超出免费额度后按字符计费。长句剧情/俚语/角色语气通常不如 AI，建议用混合通道把长句交给 AI，或直接切 AI 通道。
+- **延迟**：全屏 OCR 热态约 0.4~1.2 秒（取决于画面文字数量），翻译约 0.2~0.4 秒/块（云端 DeepSeek 关闭思考实测）、0.2~0.3 秒/块（本地 GPU 热态）或约 0.1~0.3 秒/块（腾讯云 / 百度翻译 API，主要受网络影响）；纯 CPU 本地推理约 1~3 秒。扫描与翻译已并行，且新场景出现时会立即移除旧译文，所以体感延迟主要由「OCR + 单句翻译」决定。
+- **游戏卡顿 / 显存占用**：本地小模型 `qwen2.5:1.5b` 运行约占 1.2~1.8 GB 显存（与上下文长度有关），小显存或核显设备上与游戏抢显存会导致掉帧；可在界面把「推理设备」改成「仅 CPU」、把「上下文长度」降到 512，或切到 DeepSeek 等云端 AI / 腾讯云 / 百度翻译 API（机器翻译 API 不占本地显存）。全屏 OCR 在画面持续动画时也会持续占用 CPU，可把 `config.json` 的 `ocr_threads` 降到 `2`、或把扫描范围改为「仅底部字幕区」。
 - 自动更新 / 打包未包含，当前以源码运行方式使用。
 
 ## License

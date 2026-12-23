@@ -26,13 +26,25 @@ class AppConfig:
     window_hwnd: int = 0
     window_title: str = ""
 
-    # 翻译引擎
-    engine: str = "ollama"  # ollama | deepseek | qwen | openai | claude
+    # 翻译通道
+    channel_mode: str = "ai"  # ai=仅 AI 模型；api=仅机器翻译 API；hybrid=按句长自动路由
+    engine: str = "ollama"  # AI 引擎：ollama | deepseek | qwen | openai | claude
     ollama_url: str = "http://127.0.0.1:11434"
     model: str = "qwen2.5:1.5b"
     openai_base_url: str = ""  # 云端 API / 自定义兼容接口的 Base URL；留空使用引擎默认地址
     openai_api_key: str = ""  # 云端 API Key（也可用环境变量，见 providers.py）
     thinking_mode: str = "off"  # off=关闭思考（最快）；auto=校验失败再开；on=始终开启
+    # 机器翻译 API（腾讯云 TMT / 百度翻译）
+    api_provider: str = "tencent"  # tencent | baidu
+    tencent_secret_id: str = ""
+    tencent_secret_key: str = ""
+    tencent_region: str = "ap-guangzhou"
+    baidu_app_id: str = ""
+    baidu_api_key: str = ""
+    api_qps: float = 5.0  # 机器翻译 API 每秒请求上限（百度标准版 1、个人认证 10；腾讯默认 5）
+    # 混合路由：句长 <= hybrid_threshold 走短句通道，否则走另一通道
+    hybrid_threshold: int = 24
+    hybrid_short_route: str = "api"  # api=短句走翻译 API；ai=短句走 AI
     source_language: str = "en"
     target_language: str = "zh-CN"
 
@@ -108,7 +120,7 @@ class AppConfig:
         self.band_ratio = min(0.9, max(0.08, float(self.band_ratio)))
         self.interval_ms = min(2000, max(80, int(self.interval_ms)))
         self.ocr_min_score = min(0.95, max(0.1, float(self.ocr_min_score)))
-        self.clear_after_s = min(10.0, max(0.4, float(self.clear_after_s)))
+        self.clear_after_s = min(10.0, max(0.1, float(self.clear_after_s)))
         self.similarity = min(0.99, max(0.5, float(self.similarity)))
         self.font_size = min(96, max(0, int(self.font_size)))
         self.bg_opacity = min(100, max(0, int(self.bg_opacity)))
@@ -118,6 +130,14 @@ class AppConfig:
         self.num_gpu = max(-1, int(self.num_gpu))
         self.timeout_s = min(600.0, max(5.0, float(self.timeout_s)))
         self.ocr_threads = min(32, max(1, int(self.ocr_threads)))
+        self.api_qps = min(50.0, max(0.5, float(self.api_qps)))
+        self.hybrid_threshold = min(200, max(4, int(self.hybrid_threshold)))
+        if self.channel_mode not in {"ai", "api", "hybrid"}:
+            self.channel_mode = "ai"
+        if self.api_provider not in {"tencent", "baidu"}:
+            self.api_provider = "tencent"
+        if self.hybrid_short_route not in {"api", "ai"}:
+            self.hybrid_short_route = "api"
         if self.engine not in {"ollama", "deepseek", "qwen", "openai", "claude"}:
             self.engine = "ollama"
         if self.thinking_mode not in {"off", "auto", "on"}:

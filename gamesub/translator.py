@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import logging
 import re
 import threading
@@ -9,7 +12,15 @@ from collections import OrderedDict
 import requests
 
 from .config import AppConfig
-from .providers import api_base_url, missing_key_hint, provider_preset, resolve_api_key
+from .providers import (
+    api_base_url,
+    api_provider_preset,
+    missing_api_credentials_hint,
+    missing_key_hint,
+    provider_preset,
+    resolve_api_credentials,
+    resolve_api_key,
+)
 from .subtitle import cjk_ratio, clean_translation, latin_ratio, normalize_text
 
 _logger = logging.getLogger("gamesub.translator")
@@ -547,13 +558,363 @@ class ClaudeTranslator:
         return sorted({str(item.get("id", "")).strip() for item in data if item.get("id")}, key=str.casefold)
 
 
-def create_translator(config: AppConfig):
+# ---------------------------------------------------------------------- 机器翻译 API（腾讯云 TMT / 百度翻译）
+_TENCENT_LANG = {
+    "en": "en",
+    "auto": "auto",
+    "zh-CN": "zh",
+    "zh-TW": "zh-TW",
+    "ja": "ja",
+    "ko": "ko",
+    "ru": "ru",
+    "fr": "fr",
+    "de": "de",
+    "es": "es",
+    "pt": "pt",
+}
+_BAIDU_LANG = {
+    "en": "en",
+    "auto": "auto",
+    "zh-CN": "zh",
+    "zh-TW": "cht",
+    "ja": "jp",
+    "ko": "kor",
+    "ru": "ru",
+    "fr": "fra",
+    "de": "de",
+    "es": "spa",
+    "pt": "pt",
+}
+_BAIDU_ERROR_HINTS = {
+    "52001": "请求超时，请重试",
+    "52002": "系统错误，请重试",
+    "52003": "未授权用户：请检查 AppID 是否正确、是否已开通通用文本翻译",
+    "54000": "必填参数为空",
+    "54001": "签名错误：请检查 AppID 与密钥是否匹配",
+    "54003": "访问频率受限（QPS 超限）：可调低 api_qps 或升级百度翻译版本",
+    "54004": "账户余额不足",
+    "54005": "长 query 请求频繁或文本过长",
+    "58000": "客户端 IP 非法：请检查百度翻译开放平台的 IP 白名单设置",
+    "58001": "译文语言方向不支持",
+    "58002": "服务当前已关闭",
+    "90107": "认证未通过或未生效",
+}
+
+
+def _map_language(mapping: dict[str, str], code: str, label: str) -> str:
+    value = mapping.get(str(code or "").strip())
+    if value is None:
+        raise TranslationError(f"{label} 不支持语言代码：{code}")
+    return value
+
+
+class _RateLimiter:
+    """按最小请求间隔限流，避免触发机器翻译 API 的 QPS 限制。"""
+
+    def __init__(self, qps: float) -> None:
+        self._interval = 1.0 / max(0.5, float(qps or 1.0))
+        self._lock = threading.Lock()
+        self._next_at = 0.0
+
+    def wait(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            delay = max(0.0, self._next_at - now)
+            self._next_at = max(now, self._next_at) + self._interval
+        if delay > 0:
+            time.sleep(delay)
+
+
+def _translate_api_validated(request, config: AppConfig, text: str) -> str:
+    """机器翻译 API 只请求一次：输出未通过语言校验时直接报错（同参数重试无意义）。"""
+    cleaned = clean_translation(request(text))
+    if not cleaned:
+        raise TranslationError("翻译 API 返回了空译文")
+    if not is_valid_translation(text, cleaned, config.target_language):
+        raise TranslationError(f"翻译 API 输出未通过目标语言校验（{text!r} → {cleaned!r}）")
+    return cleaned
+
+
+def _tencent_authorization(
+    secret_id: str,
+    secret_key: str,
+    *,
+    host: str,
+    service: str,
+    action: str,
+    payload: bytes,
+    timestamp: int,
+) -> str:
+    """腾讯云 API 3.0 TC3-HMAC-SHA256 签名。"""
+    date = time.strftime("%Y-%m-%d", time.gmtime(timestamp))
+    content_type = "application/json; charset=utf-8"
+    canonical_headers = (
+        f"content-type:{content_type}\n"
+        f"host:{host}\n"
+        f"x-tc-action:{action.lower()}\n"
+    )
+    signed_headers = "content-type;host;x-tc-action"
+    hashed_payload = hashlib.sha256(payload).hexdigest()
+    canonical_request = f"POST\n/\n{canonical_headers}\n{signed_headers}\n{hashed_payload}"
+    credential_scope = f"{date}/{service}/tc3_request"
+    string_to_sign = (
+        f"TC3-HMAC-SHA256\n{timestamp}\n{credential_scope}\n"
+        f"{hashlib.sha256(canonical_request.encode('utf-8')).hexdigest()}"
+    )
+
+    def _hmac(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+    secret_date = _hmac(("TC3" + secret_key).encode("utf-8"), date)
+    secret_service = _hmac(secret_date, service)
+    secret_signing = _hmac(secret_service, "tc3_request")
+    signature = hmac.new(secret_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    return (
+        f"TC3-HMAC-SHA256 Credential={secret_id}/{credential_scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+
+
+class TencentTranslator:
+    """腾讯云机器翻译 TMT（TextTranslate，API 3.0，TC3-HMAC-SHA256 签名）。
+
+    不走 SDK 依赖，直接用 requests + 标准库签名；单次请求 < 6000 字符，默认 5 QPS。
+    """
+
+    HOST = "tmt.tencentcloudapi.com"
+    ENDPOINT = "https://tmt.tencentcloudapi.com"
+    SERVICE = "tmt"
+    VERSION = "2018-03-21"
+    ACTION = "TextTranslate"
+
+    def __init__(self, config: AppConfig, session: requests.Session | None = None) -> None:
+        self.config = config
+        self.preset = api_provider_preset("tencent")
+        self.session = session or requests.Session()
+        self.region = str(getattr(config, "tencent_region", "") or "ap-guangzhou").strip() or "ap-guangzhou"
+        self._limiter = _RateLimiter(getattr(config, "api_qps", 5.0))
+
+    def _credentials(self) -> tuple[str, str]:
+        secret_id, secret_key = resolve_api_credentials(
+            "tencent",
+            getattr(self.config, "tencent_secret_id", ""),
+            getattr(self.config, "tencent_secret_key", ""),
+        )
+        if not secret_id or not secret_key:
+            raise TranslationError(missing_api_credentials_hint("tencent"))
+        return secret_id, secret_key
+
+    def _request(self, text: str, *, strict: bool = False, simple: bool = False, thinking: bool = False) -> str:
+        secret_id, secret_key = self._credentials()
+        payload_obj = {
+            "SourceText": text,
+            "Source": _map_language(_TENCENT_LANG, self.config.source_language, "腾讯云翻译"),
+            "Target": _map_language(_TENCENT_LANG, self.config.target_language, "腾讯云翻译"),
+            "ProjectId": 0,
+        }
+        payload = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        timestamp = int(time.time())
+        headers = {
+            "Authorization": _tencent_authorization(
+                secret_id,
+                secret_key,
+                host=self.HOST,
+                service=self.SERVICE,
+                action=self.ACTION,
+                payload=payload,
+                timestamp=timestamp,
+            ),
+            "Content-Type": "application/json; charset=utf-8",
+            "Host": self.HOST,
+            "X-TC-Action": self.ACTION,
+            "X-TC-Timestamp": str(timestamp),
+            "X-TC-Version": self.VERSION,
+            "X-TC-Region": self.region,
+        }
+        self._limiter.wait()
+        try:
+            response = self.session.post(
+                self.ENDPOINT, headers=headers, data=payload, timeout=(5, self.config.timeout_s)
+            )
+        except requests.RequestException as exc:
+            raise TranslationError(f"无法连接 {self.preset.label}（{self.ENDPOINT}）：{exc}") from exc
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise TranslationError(
+                f"{self.preset.label} 返回了无法解析的内容（HTTP {response.status_code}）：{_response_detail(response)}"
+            ) from exc
+        resp = data.get("Response") if isinstance(data, dict) else None
+        if not isinstance(resp, dict):
+            raise TranslationError(f"{self.preset.label} 返回格式异常：{str(data)[:300]}")
+        error = resp.get("Error")
+        if isinstance(error, dict):
+            code = str(error.get("Code") or "")
+            message = str(error.get("Message") or "")
+            raise TranslationError(self._friendly_error(code, message))
+        if response.status_code >= 400:
+            raise TranslationError(
+                f"{self.preset.label} 请求失败（HTTP {response.status_code}）：{_response_detail(response)}"
+            )
+        return str(resp.get("TargetText") or "")
+
+    def _friendly_error(self, code: str, message: str) -> str:
+        lowered = code.casefold()
+        if "signature" in lowered or "secretid" in lowered or "authfailure" in lowered:
+            return f"腾讯云翻译认证失败（{code}）：请检查 SecretId / SecretKey 是否正确。{message}"
+        if "requestlimitexceeded" in lowered:
+            return f"腾讯云翻译请求过于频繁（{code}）：可调低 api_qps。{message}"
+        if "nofreeamount" in lowered or "insufficient" in lowered or "arrears" in lowered:
+            return f"腾讯云翻译免费额度已用完或账户欠费（{code}）：{message}"
+        if "texttoolong" in lowered or "length" in lowered:
+            return f"腾讯云翻译文本过长（{code}）：{message}"
+        return f"腾讯云翻译失败（{code}）：{message}"
+
+    def translate(self, text: str) -> str:
+        return _translate_api_validated(self._request, self.config, text)
+
+    def warmup(self) -> None:
+        return
+
+    def list_models(self) -> list[str]:
+        return []
+
+
+class BaiduTranslator:
+    """百度翻译开放平台 通用文本翻译 API（MD5 签名）。"""
+
+    ENDPOINT = "https://fanyi-api.baidu.com/api/trans/vip/translate"
+
+    def __init__(self, config: AppConfig, session: requests.Session | None = None) -> None:
+        self.config = config
+        self.preset = api_provider_preset("baidu")
+        self.session = session or requests.Session()
+        self._limiter = _RateLimiter(getattr(config, "api_qps", 5.0))
+
+    def _credentials(self) -> tuple[str, str]:
+        app_id, secret = resolve_api_credentials(
+            "baidu",
+            getattr(self.config, "baidu_app_id", ""),
+            getattr(self.config, "baidu_api_key", ""),
+        )
+        if not app_id or not secret:
+            raise TranslationError(missing_api_credentials_hint("baidu"))
+        return app_id, secret
+
+    def _request(self, text: str, *, strict: bool = False, simple: bool = False, thinking: bool = False) -> str:
+        app_id, secret = self._credentials()
+        source = _map_language(_BAIDU_LANG, self.config.source_language, "百度翻译")
+        target = _map_language(_BAIDU_LANG, self.config.target_language, "百度翻译")
+        salt = str(int(time.time() * 1000))
+        sign = hashlib.md5((app_id + text + salt + secret).encode("utf-8")).hexdigest()
+        form = {"q": text, "from": source, "to": target, "appid": app_id, "salt": salt, "sign": sign}
+        self._limiter.wait()
+        try:
+            response = self.session.post(self.ENDPOINT, data=form, timeout=(5, self.config.timeout_s))
+        except requests.RequestException as exc:
+            raise TranslationError(f"无法连接 {self.preset.label}（{self.ENDPOINT}）：{exc}") from exc
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise TranslationError(
+                f"{self.preset.label} 返回了无法解析的内容（HTTP {response.status_code}）：{_response_detail(response)}"
+            ) from exc
+        if not isinstance(data, dict):
+            raise TranslationError(f"{self.preset.label} 返回格式异常：{str(data)[:300]}")
+        error_code = str(data.get("error_code") or "")
+        if error_code and error_code != "0":
+            hint = _BAIDU_ERROR_HINTS.get(error_code, str(data.get("error_msg") or ""))
+            raise TranslationError(f"百度翻译失败（{error_code}）：{hint}")
+        if response.status_code >= 400:
+            raise TranslationError(
+                f"{self.preset.label} 请求失败（HTTP {response.status_code}）：{_response_detail(response)}"
+            )
+        results = data.get("trans_result") or []
+        parts = [str(item.get("dst") or "") for item in results if isinstance(item, dict)]
+        return "\n".join(parts)
+
+    def translate(self, text: str) -> str:
+        return _translate_api_validated(self._request, self.config, text)
+
+    def warmup(self) -> None:
+        return
+
+    def list_models(self) -> list[str]:
+        return []
+
+
+class HybridTranslator:
+    """混合路由：按句长在机器翻译 API 与 AI 模型之间选择，主通道失败时自动回退到另一通道。"""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        session: requests.Session | None = None,
+        *,
+        ai_translator=None,
+        api_translator=None,
+    ) -> None:
+        self.config = config
+        self.ai = ai_translator if ai_translator is not None else create_ai_translator(config, session=session)
+        self.api = api_translator if api_translator is not None else create_api_translator(config, session=session)
+
+    def _prefer_api(self, text: str) -> bool:
+        threshold = int(getattr(self.config, "hybrid_threshold", 24) or 24)
+        short_route = str(getattr(self.config, "hybrid_short_route", "api") or "api").casefold()
+        is_short = len(text.strip()) <= threshold
+        return is_short if short_route != "ai" else not is_short
+
+    def translate(self, text: str) -> str:
+        if self._prefer_api(text):
+            primary, secondary = self.api, self.ai
+            primary_label, secondary_label = "翻译 API", "AI 模型"
+        else:
+            primary, secondary = self.ai, self.api
+            primary_label, secondary_label = "AI 模型", "翻译 API"
+        try:
+            return primary.translate(text)
+        except TranslationError as primary_exc:
+            try:
+                return secondary.translate(text)
+            except TranslationError as secondary_exc:
+                raise TranslationError(
+                    f"{primary_label} 失败（{primary_exc}）；回退 {secondary_label} 也失败（{secondary_exc}）"
+                ) from secondary_exc
+
+    def warmup(self) -> None:
+        # 纯 API 通道不需要预热；混合模式只预热 AI，失败也不阻塞（翻译时还能回退到 API）
+        try:
+            self.ai.warmup()
+        except Exception:  # noqa: BLE001
+            _logger.warning("混合模式 AI 预热失败，将继续使用翻译 API 并在需要时回退", exc_info=True)
+
+    def list_models(self) -> list[str]:
+        return self.ai.list_models()
+
+
+def create_ai_translator(config: AppConfig, session: requests.Session | None = None):
     engine = str(config.engine or "ollama").casefold()
     if engine == "claude":
-        return ClaudeTranslator(config)
+        return ClaudeTranslator(config, session=session)
     if engine in {"openai", "deepseek", "qwen"}:
-        return OpenAICompatTranslator(config)
-    return OllamaTranslator(config)
+        return OpenAICompatTranslator(config, session=session)
+    return OllamaTranslator(config, session=session)
+
+
+def create_api_translator(config: AppConfig, session: requests.Session | None = None):
+    provider = str(getattr(config, "api_provider", "tencent") or "tencent").casefold()
+    if provider == "baidu":
+        return BaiduTranslator(config, session=session)
+    return TencentTranslator(config, session=session)
+
+
+def create_translator(config: AppConfig, session: requests.Session | None = None):
+    channel = str(getattr(config, "channel_mode", "ai") or "ai").casefold()
+    if channel == "api":
+        return create_api_translator(config, session=session)
+    if channel == "hybrid":
+        return HybridTranslator(config, session=session)
+    return create_ai_translator(config, session=session)
 
 
 class TranslationCache:
@@ -600,8 +961,12 @@ class TranslationService:
     def cache_prefix(self) -> str:
         engine = str(self.config.engine or "ollama")
         base = self.config.ollama_url if engine == "ollama" else self.config.openai_base_url
+        channel = str(getattr(self.config, "channel_mode", "ai") or "ai")
+        api_provider = str(getattr(self.config, "api_provider", "tencent") or "tencent")
         return (
-            f"{engine}|{base}|{self.config.model}|{self.config.thinking_mode}|"
+            f"{channel}|{engine}|{base}|{self.config.model}|{self.config.thinking_mode}|"
+            f"{api_provider}|{getattr(self.config, 'tencent_region', '')}|"
+            f"{getattr(self.config, 'hybrid_short_route', 'api')}|{getattr(self.config, 'hybrid_threshold', 24)}|"
             f"{self.config.source_language}|{self.config.target_language}"
         )
 

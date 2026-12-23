@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import unittest
 from unittest import mock
@@ -5,15 +7,25 @@ from unittest import mock
 import requests
 
 from gamesub.config import AppConfig
-from gamesub.providers import provider_preset, resolve_api_key
+from gamesub.providers import (
+    api_provider_preset,
+    provider_preset,
+    resolve_api_credentials,
+    resolve_api_key,
+)
 from gamesub.translator import (
+    BaiduTranslator,
     ClaudeTranslator,
+    HybridTranslator,
     OllamaTranslator,
     OpenAICompatTranslator,
+    TencentTranslator,
     TranslationCache,
     TranslationError,
     TranslationService,
+    _tencent_authorization,
     build_system_prompt,
+    create_translator,
     is_valid_translation,
 )
 
@@ -499,6 +511,352 @@ class ProviderConfigTests(unittest.TestCase):
         cfg.clamp()
         self.assertEqual(cfg.engine, "deepseek")
         self.assertEqual(cfg.thinking_mode, "auto")
+
+    def test_config_clamps_channel_and_api_fields(self):
+        cfg = AppConfig(
+            channel_mode="weird",
+            api_provider="nope",
+            hybrid_short_route="x",
+            api_qps=999,
+            hybrid_threshold=1,
+        )
+        cfg.clamp()
+        self.assertEqual(cfg.channel_mode, "ai")
+        self.assertEqual(cfg.api_provider, "tencent")
+        self.assertEqual(cfg.hybrid_short_route, "api")
+        self.assertEqual(cfg.api_qps, 50.0)
+        self.assertEqual(cfg.hybrid_threshold, 4)
+
+    def test_default_clear_after_survives_clamp(self):
+        cfg = AppConfig()
+        cfg.clamp()
+        self.assertAlmostEqual(cfg.clear_after_s, 0.25)
+
+    def test_api_provider_presets_have_defaults(self):
+        for provider in ("tencent", "baidu"):
+            preset = api_provider_preset(provider)
+            self.assertEqual(preset.provider, provider)
+            self.assertTrue(preset.label)
+            self.assertTrue(preset.id_label)
+            self.assertTrue(preset.key_label)
+            self.assertTrue(preset.env_vars_id)
+            self.assertTrue(preset.env_vars_key)
+            self.assertTrue(preset.free_hint)
+
+    def test_api_credentials_env_fallback(self):
+        with mock.patch.dict(
+            os.environ,
+            {"TENCENTCLOUD_SECRET_ID": "id-env", "TENCENTCLOUD_SECRET_KEY": "key-env"},
+            clear=False,
+        ):
+            self.assertEqual(resolve_api_credentials("tencent", "", ""), ("id-env", "key-env"))
+            self.assertEqual(resolve_api_credentials("tencent", "ui-id", "ui-key"), ("ui-id", "ui-key"))
+        with mock.patch.dict(
+            os.environ,
+            {"BAIDU_TRANSLATE_APP_ID": "app-env", "BAIDU_TRANSLATE_KEY": "baidu-env-key"},
+            clear=False,
+        ):
+            self.assertEqual(resolve_api_credentials("baidu", "", ""), ("app-env", "baidu-env-key"))
+
+
+class TencentTranslatorTests(unittest.TestCase):
+    def test_request_headers_payload_and_response(self):
+        session = FakeSession(
+            [FakeResponse(200, {"Response": {"TargetText": "守住阵线！", "RequestId": "req-1"}})]
+        )
+        cfg = config(
+            channel_mode="api",
+            api_provider="tencent",
+            tencent_secret_id="AKIDtest",
+            tencent_secret_key="secret-key",
+            tencent_region="ap-guangzhou",
+            api_qps=20,
+        )
+        translator = TencentTranslator(cfg, session=session)
+        self.assertEqual(translator.translate("Hold the line!"), "守住阵线！")
+        method, url, kwargs = session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(url, "https://tmt.tencentcloudapi.com")
+        headers = kwargs["headers"]
+        self.assertEqual(headers["X-TC-Action"], "TextTranslate")
+        self.assertEqual(headers["X-TC-Version"], "2018-03-21")
+        self.assertEqual(headers["X-TC-Region"], "ap-guangzhou")
+        self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+        self.assertTrue(
+            headers["Authorization"].startswith("TC3-HMAC-SHA256 Credential=AKIDtest/")
+        )
+        self.assertIn("SignedHeaders=content-type;host;x-tc-action", headers["Authorization"])
+        body = json.loads(kwargs["data"].decode("utf-8"))
+        self.assertEqual(
+            body,
+            {"SourceText": "Hold the line!", "Source": "en", "Target": "zh", "ProjectId": 0},
+        )
+
+    def test_authorization_format_and_date(self):
+        auth = _tencent_authorization(
+            "AKID",
+            "KEY",
+            host="tmt.tencentcloudapi.com",
+            service="tmt",
+            action="TextTranslate",
+            payload=b"{}",
+            timestamp=1700000000,
+        )
+        self.assertRegex(
+            auth,
+            r"^TC3-HMAC-SHA256 Credential=AKID/2023-11-14/tmt/tc3_request, "
+            r"SignedHeaders=content-type;host;x-tc-action, Signature=[0-9a-f]{64}$",
+        )
+
+    def test_error_maps_to_friendly_message(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    200,
+                    {"Response": {"Error": {"Code": "AuthFailure.SignatureFailure", "Message": "bad sign"}}},
+                )
+            ]
+        )
+        cfg = config(
+            api_provider="tencent",
+            tencent_secret_id="AKIDtest",
+            tencent_secret_key="wrong",
+            api_qps=20,
+        )
+        translator = TencentTranslator(cfg, session=session)
+        with self.assertRaises(TranslationError) as ctx:
+            translator.translate("Hello")
+        self.assertIn("SecretId / SecretKey", str(ctx.exception))
+
+    def test_missing_credentials_hint(self):
+        env_blank = {
+            "TENCENTCLOUD_SECRET_ID": "",
+            "TENCENT_SECRET_ID": "",
+            "TENCENTCLOUD_SECRET_KEY": "",
+            "TENCENT_SECRET_KEY": "",
+        }
+        with mock.patch.dict(os.environ, env_blank, clear=False):
+            translator = TencentTranslator(config(api_provider="tencent"), session=FakeSession([]))
+            with self.assertRaises(TranslationError) as ctx:
+                translator.translate("Hello")
+        self.assertIn("SecretId", str(ctx.exception))
+        self.assertIn("SecretKey", str(ctx.exception))
+
+    def test_invalid_target_language_output_is_rejected_without_retry(self):
+        session = FakeSession([FakeResponse(200, {"Response": {"TargetText": "Hold the line!"}})])
+        cfg = config(
+            api_provider="tencent",
+            tencent_secret_id="AKIDtest",
+            tencent_secret_key="secret-key",
+            api_qps=20,
+        )
+        translator = TencentTranslator(cfg, session=session)
+        with self.assertRaises(TranslationError) as ctx:
+            translator.translate("Hold the line!")
+        self.assertIn("目标语言校验", str(ctx.exception))
+        self.assertEqual(len(session.calls), 1)
+
+    def test_language_mapping(self):
+        session = FakeSession([FakeResponse(200, {"Response": {"TargetText": "你好"}})])
+        cfg = config(
+            api_provider="tencent",
+            tencent_secret_id="AKIDtest",
+            tencent_secret_key="secret-key",
+            source_language="ja",
+            target_language="zh-TW",
+            api_qps=20,
+        )
+        TencentTranslator(cfg, session=session).translate("こんにちは")
+        body = json.loads(session.calls[0][2]["data"].decode("utf-8"))
+        self.assertEqual(body["Source"], "ja")
+        self.assertEqual(body["Target"], "zh-TW")
+
+
+class BaiduTranslatorTests(unittest.TestCase):
+    def test_request_form_and_md5_signature(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    200,
+                    {"from": "en", "to": "zh", "trans_result": [{"src": "Hold the line!", "dst": "守住阵线！"}]},
+                )
+            ]
+        )
+        cfg = config(
+            channel_mode="api",
+            api_provider="baidu",
+            baidu_app_id="2024app",
+            baidu_api_key="secret",
+            api_qps=20,
+        )
+        translator = BaiduTranslator(cfg, session=session)
+        self.assertEqual(translator.translate("Hold the line!"), "守住阵线！")
+        method, url, kwargs = session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(url, "https://fanyi-api.baidu.com/api/trans/vip/translate")
+        form = kwargs["data"]
+        self.assertEqual(form["q"], "Hold the line!")
+        self.assertEqual(form["from"], "en")
+        self.assertEqual(form["to"], "zh")
+        self.assertEqual(form["appid"], "2024app")
+        expected = hashlib.md5(
+            ("2024app" + "Hold the line!" + form["salt"] + "secret").encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(form["sign"], expected)
+
+    def test_error_code_maps_to_hint(self):
+        session = FakeSession([FakeResponse(200, {"error_code": "54003", "error_msg": "Invalid Access Limit"})])
+        cfg = config(api_provider="baidu", baidu_app_id="app", baidu_api_key="secret", api_qps=20)
+        translator = BaiduTranslator(cfg, session=session)
+        with self.assertRaises(TranslationError) as ctx:
+            translator.translate("Hello")
+        self.assertIn("54003", str(ctx.exception))
+        self.assertIn("QPS", str(ctx.exception))
+
+    def test_missing_credentials_hint(self):
+        env_blank = {
+            "BAIDU_TRANSLATE_APP_ID": "",
+            "BAIDU_APP_ID": "",
+            "BAIDU_TRANSLATE_KEY": "",
+            "BAIDU_TRANSLATE_SECRET_KEY": "",
+        }
+        with mock.patch.dict(os.environ, env_blank, clear=False):
+            translator = BaiduTranslator(config(api_provider="baidu"), session=FakeSession([]))
+            with self.assertRaises(TranslationError) as ctx:
+                translator.translate("Hello")
+        self.assertIn("AppID", str(ctx.exception))
+
+    def test_language_mapping(self):
+        session = FakeSession([FakeResponse(200, {"trans_result": [{"dst": "你好"}]})])
+        cfg = config(
+            api_provider="baidu",
+            baidu_app_id="app",
+            baidu_api_key="secret",
+            source_language="ja",
+            target_language="zh-TW",
+            api_qps=20,
+        )
+        BaiduTranslator(cfg, session=session).translate("こんにちは")
+        form = session.calls[0][2]["data"]
+        self.assertEqual(form["from"], "jp")
+        self.assertEqual(form["to"], "cht")
+
+    def test_multi_line_result_joined(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    200,
+                    {
+                        "trans_result": [
+                            {"src": "Line one", "dst": "第一行"},
+                            {"src": "Line two", "dst": "第二行"},
+                        ]
+                    },
+                )
+            ]
+        )
+        cfg = config(api_provider="baidu", baidu_app_id="app", baidu_api_key="secret", api_qps=20)
+        translator = BaiduTranslator(cfg, session=session)
+        self.assertEqual(translator.translate("Line one\nLine two"), "第一行\n第二行")
+
+
+class _RecordingTranslator:
+    def __init__(self, name: str, *, result: str | None = None, error: str | None = None) -> None:
+        self.name = name
+        self.result = result if result is not None else f"{name} 译文"
+        self.error = error
+        self.calls: list[str] = []
+        self.warmups = 0
+
+    def translate(self, text: str) -> str:
+        self.calls.append(text)
+        if self.error:
+            raise TranslationError(self.error)
+        return self.result
+
+    def warmup(self) -> None:
+        self.warmups += 1
+
+    def list_models(self) -> list[str]:
+        return []
+
+
+class HybridTranslatorTests(unittest.TestCase):
+    def _hybrid(self, short_route: str, *, threshold: int = 10, ai=None, api=None):
+        cfg = config(
+            channel_mode="hybrid",
+            hybrid_short_route=short_route,
+            hybrid_threshold=threshold,
+        )
+        ai = ai or _RecordingTranslator("ai")
+        api = api or _RecordingTranslator("api")
+        return HybridTranslator(cfg, ai_translator=ai, api_translator=api), ai, api
+
+    def test_short_route_api_then_long_route_ai(self):
+        hybrid, ai, api = self._hybrid("api", threshold=10)
+        self.assertEqual(hybrid.translate("Start"), "api 译文")
+        self.assertEqual(api.calls, ["Start"])
+        self.assertEqual(ai.calls, [])
+        long_text = "This is a much longer dialogue line."
+        self.assertEqual(hybrid.translate(long_text), "ai 译文")
+        self.assertEqual(ai.calls, [long_text])
+
+    def test_short_route_ai_then_long_route_api(self):
+        hybrid, ai, api = self._hybrid("ai", threshold=10)
+        self.assertEqual(hybrid.translate("Start"), "ai 译文")
+        self.assertEqual(ai.calls, ["Start"])
+        long_text = "This is a much longer dialogue line."
+        self.assertEqual(hybrid.translate(long_text), "api 译文")
+        self.assertEqual(api.calls, [long_text])
+
+    def test_primary_failure_falls_back_to_secondary(self):
+        ai = _RecordingTranslator("ai", error="AI 失败")
+        api = _RecordingTranslator("api", result="API 译文")
+        hybrid, _, _ = self._hybrid("ai", threshold=10, ai=ai, api=api)
+        self.assertEqual(hybrid.translate("Start"), "API 译文")
+        self.assertEqual(api.calls, ["Start"])
+
+    def test_both_channels_fail_reports_both(self):
+        ai = _RecordingTranslator("ai", error="AI 失败")
+        api = _RecordingTranslator("api", error="API 失败")
+        hybrid, _, _ = self._hybrid("ai", threshold=10, ai=ai, api=api)
+        with self.assertRaises(TranslationError) as ctx:
+            hybrid.translate("Start")
+        self.assertIn("AI 失败", str(ctx.exception))
+        self.assertIn("API 失败", str(ctx.exception))
+
+    def test_warmup_only_warms_ai(self):
+        hybrid, ai, api = self._hybrid("api")
+        hybrid.warmup()
+        self.assertEqual(ai.warmups, 1)
+        self.assertEqual(api.warmups, 0)
+
+
+class ChannelFactoryTests(unittest.TestCase):
+    def test_create_translator_by_channel(self):
+        self.assertIsInstance(create_translator(config(channel_mode="ai")), OllamaTranslator)
+        self.assertIsInstance(
+            create_translator(config(channel_mode="api", api_provider="tencent")),
+            TencentTranslator,
+        )
+        self.assertIsInstance(
+            create_translator(config(channel_mode="api", api_provider="baidu")),
+            BaiduTranslator,
+        )
+        self.assertIsInstance(create_translator(config(channel_mode="hybrid")), HybridTranslator)
+
+    def test_cache_prefix_isolated_by_channel_and_provider(self):
+        ai_prefix = TranslationService(config(channel_mode="ai")).cache_prefix
+        tencent_prefix = TranslationService(
+            config(channel_mode="api", api_provider="tencent")
+        ).cache_prefix
+        baidu_prefix = TranslationService(
+            config(channel_mode="api", api_provider="baidu")
+        ).cache_prefix
+        hybrid_prefix = TranslationService(config(channel_mode="hybrid")).cache_prefix
+        self.assertEqual(len({ai_prefix, tencent_prefix, baidu_prefix, hybrid_prefix}), 4)
+        self.assertIn("api|", tencent_prefix)
+        self.assertIn("hybrid|", hybrid_prefix)
 
 
 class CacheAndServiceTests(unittest.TestCase):
