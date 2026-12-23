@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 
 from . import version, windows
 from .config import AppConfig
+from .global_cache import GlobalCache, language_scope
 from .overlay import SubtitleOverlayManager
 from .pipeline import PipelineWorker
 from .profiles import (
@@ -62,6 +63,7 @@ from .providers import (
     resolve_api_key,
 )
 from .theme import STYLESHEET
+from .subtitle import normalize_text
 from .translator import (
     LANGUAGE_CHOICES,
     TermCache,
@@ -120,6 +122,175 @@ def _format_cache_scope(prefix: str, current_prefix: str = "") -> str:
     return text
 
 
+class GlobalCacheDialog(QDialog):
+    """用户手工维护的全局词条缓存（所有游戏档案共用，程序只读）。"""
+
+    def __init__(
+        self,
+        global_cache: GlobalCache,
+        scope: str,
+        on_changed=None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.global_cache = global_cache
+        self.scope = scope
+        self._on_changed = on_changed
+        self.setWindowTitle("全局词条缓存")
+        self.resize(760, 520)
+        self.setModal(True)
+        self._build_ui()
+        self._reload()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        hint = QLabel(
+            f"当前语言对：{_format_language_scope(self.scope)}（文件：{self.global_cache.path.name}）。\n"
+            "全局词条由你手动维护，所有游戏档案共用；程序与 AI 不会自动新增、修改或删除这里的内容。"
+            "查询顺序：内存整句缓存 → 全局词条 → 当前档案缓存 → AI/翻译 API；全局与当前档案冲突时以全局为准，"
+            "全局命中不会写回当前档案；「清空缓存」只清当前档案，不会动全局词条。"
+        )
+        hint.setObjectName("subtitleLabel")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.table = QTableWidget(0, 2)
+        self.table.setHorizontalHeaderLabels(["原文", "译文（双击修改）"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+            | QAbstractItemView.EditTrigger.EditKeyPressed
+            | QAbstractItemView.EditTrigger.AnyKeyPressed
+        )
+        self.table.verticalHeader().setVisible(False)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.table, 1)
+
+        buttons = QHBoxLayout()
+        self.add_btn = QPushButton("新增词条")
+        self.add_btn.clicked.connect(self._add_row)
+        self.delete_btn = QPushButton("删除选中")
+        self.delete_btn.setToolTip("删除选中的全局词条并立即写入 global_cache.json。")
+        self.delete_btn.clicked.connect(self._delete_selected)
+        self.refresh_btn = QPushButton("刷新")
+        self.refresh_btn.clicked.connect(self._reload)
+        self.save_btn = QPushButton("保存修改")
+        self.save_btn.setDefault(True)
+        self.save_btn.clicked.connect(self._save)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        buttons.addWidget(self.add_btn)
+        buttons.addWidget(self.delete_btn)
+        buttons.addWidget(self.refresh_btn)
+        buttons.addStretch(1)
+        buttons.addWidget(self.save_btn)
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+    def _reload(self) -> None:
+        reloaded = self.global_cache.reload_if_changed()
+        entries = sorted(
+            self.global_cache.entries(self.scope),
+            key=lambda item: str(item["source"]).casefold(),
+        )
+        self.table.setRowCount(0)
+        for row, entry in enumerate(entries):
+            self.table.insertRow(row)
+            source_item = QTableWidgetItem(str(entry["source"]))
+            source_item.setFlags(source_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            trans_item = QTableWidgetItem(str(entry["translation"]))
+            self.table.setItem(row, 0, source_item)
+            self.table.setItem(row, 1, trans_item)
+        self.table.resizeRowsToContents()
+        if reloaded and callable(self._on_changed):
+            self._on_changed()
+
+    def _add_row(self) -> None:
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        source_item = QTableWidgetItem("")
+        trans_item = QTableWidgetItem("")
+        self.table.setItem(row, 0, source_item)
+        self.table.setItem(row, 1, trans_item)
+        self.table.setCurrentCell(row, 0)
+        self.table.editItem(source_item)
+
+    def _current_pairs(self, *, skip_rows: set[int] | None = None) -> list[tuple[str, str]] | None:
+        skip = skip_rows or set()
+        pairs: list[tuple[str, str]] = []
+        for row in range(self.table.rowCount()):
+            if row in skip:
+                continue
+            source_item = self.table.item(row, 0)
+            trans_item = self.table.item(row, 1)
+            source = source_item.text().strip() if source_item is not None else ""
+            translation = trans_item.text().strip() if trans_item is not None else ""
+            if not source and not translation:
+                continue
+            if not source or not translation:
+                QMessageBox.warning(
+                    self, "保存失败", f"第 {row + 1} 行的原文或译文为空，请补全后再保存。"
+                )
+                self.table.setCurrentCell(row, 0 if not source else 1)
+                return None
+            pairs.append((source, translation))
+        return pairs
+
+    def _delete_selected(self) -> None:
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(self, "删除全局词条", "请先选中要删除的行。")
+            return
+        if QMessageBox.question(
+            self,
+            "删除全局词条",
+            f"确定删除选中的 {len(rows)} 条全局词条吗？删除后这些文本会回到当前档案缓存 / AI / 翻译 API 查询。",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        pairs = self._current_pairs(skip_rows=set(rows))
+        if pairs is None:
+            return
+        self.global_cache.reload_if_changed()
+        self.global_cache.save_scope(self.scope, pairs)
+        if callable(self._on_changed):
+            self._on_changed()
+        self._reload()
+
+    def _save(self) -> None:
+        pairs = self._current_pairs()
+        if pairs is None:
+            return
+        existing = sorted(
+            (str(item["source"]), str(item["translation"]))
+            for item in self.global_cache.entries(self.scope)
+        )
+        if sorted(pairs) == existing:
+            QMessageBox.information(self, "保存修改", "没有需要保存的修改。")
+            return
+        # 保存前先同步其他语言对/外部修改，再用当前表格内容替换本语言对
+        self.global_cache.reload_if_changed()
+        count = self.global_cache.save_scope(self.scope, pairs)
+        if callable(self._on_changed):
+            self._on_changed()
+        self._reload()
+        QMessageBox.information(
+            self,
+            "保存修改",
+            f"已保存全局词条：当前语言对共 {count} 条（写入 {self.global_cache.path.name}）。",
+        )
+
+
+def _format_language_scope(scope: str) -> str:
+    parts = str(scope or "").split("|")
+    if len(parts) == 2 and all(parts):
+        return f"{parts[0]} → {parts[1]}"
+    return str(scope or "（未知语言对）")
+
+
 class TermCacheDialog(QDialog):
     """查看/编辑持久化常用句缓存：可直接修改译文、删除条目或新增当前模型条目。"""
 
@@ -129,11 +300,18 @@ class TermCacheDialog(QDialog):
         current_prefix: str,
         on_changed=None,
         parent=None,
+        *,
+        global_cache: GlobalCache | None = None,
+        global_scope: str = "",
+        on_global_changed=None,
     ) -> None:
         super().__init__(parent)
         self.term_cache = term_cache
         self._current_prefix = current_prefix
         self._on_changed = on_changed
+        self.global_cache = global_cache
+        self._global_scope = global_scope
+        self._on_global_changed = on_global_changed
         self._all_entries: list[dict[str, object]] = []
         self.setWindowTitle("常用句/术语缓存")
         self.resize(820, 560)
@@ -163,7 +341,9 @@ class TermCacheDialog(QDialog):
             "改译文请务必改在这里显示的条目；旧格式（全局）和其他模型/通道的条目当前配置不会读取。\n"
             "双击「译文」单元格即可修改，改完点「保存修改」立即生效；勾选「锁定」的条目不会被 LRU 自动淘汰，"
             "也不会被「清空缓存」清掉。精确相同的文本会直接使用你改后的译文（AI / 翻译 API 通道都生效）；"
-            "AI 翻译的句子中出现已缓存的单词/人名术语时会作为译名参考（不限句长）。"
+            "AI 翻译的句子中出现已缓存的单词/人名术语时会作为译名参考（不限句长）。\n"
+            "若「全局词条」里也有相同原文，以全局词条为准（可在主界面点「全局词条」查看/修改）；"
+            "选中条目后点「升级选中为全局」可复制到全局词条，所有游戏档案共用。"
         )
         hint.setObjectName("subtitleLabel")
         hint.setWordWrap(True)
@@ -196,6 +376,13 @@ class TermCacheDialog(QDialog):
             "只会占用缓存上限。默认保留已锁定的旧格式条目。"
         )
         self.prune_legacy_btn.clicked.connect(self._prune_legacy)
+        self.upgrade_btn = QPushButton("升级选中为全局")
+        self.upgrade_btn.setToolTip(
+            "把当前表格中选中的条目复制/更新到全局词条（所有游戏档案共用，全局优先于当前档案）。"
+            "不会删除当前档案中的条目；保存/修改译文后请先点「保存修改」，或直接使用表格当前显示的内容升级。"
+        )
+        self.upgrade_btn.setEnabled(self.global_cache is not None)
+        self.upgrade_btn.clicked.connect(self._upgrade_selected)
         self.refresh_btn = QPushButton("刷新")
         self.refresh_btn.clicked.connect(self._reload)
         self.save_btn = QPushButton("保存修改")
@@ -205,6 +392,7 @@ class TermCacheDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         buttons.addWidget(self.add_btn)
         buttons.addWidget(self.delete_btn)
+        buttons.addWidget(self.upgrade_btn)
         buttons.addWidget(self.prune_legacy_btn)
         buttons.addWidget(self.refresh_btn)
         buttons.addStretch(1)
@@ -332,6 +520,53 @@ class TermCacheDialog(QDialog):
         self._reload()
         QMessageBox.information(self, "清理旧格式缓存", f"已清理 {removed} 条旧格式缓存。")
 
+    def _upgrade_selected(self) -> None:
+        if self.global_cache is None:
+            QMessageBox.information(self, "升级为全局", "当前没有可用的全局缓存。")
+            return
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(self, "升级为全局", "请先在表格中选中要升级为全局词条的条目。")
+            return
+        selected_pairs: list[tuple[str, str]] = []
+        for row in rows:
+            source_item = self.table.item(row, 2)
+            trans_item = self.table.item(row, 3)
+            source = source_item.text().strip() if source_item is not None else ""
+            translation = trans_item.text().strip() if trans_item is not None else ""
+            if not source or not translation:
+                QMessageBox.warning(
+                    self, "升级为全局", f"第 {row + 1} 行的原文或译文为空，请补全后再升级。"
+                )
+                return
+            selected_pairs.append((source, translation))
+        if not selected_pairs:
+            return
+        scope_text = _format_language_scope(self._global_scope)
+        if QMessageBox.question(
+            self,
+            "升级为全局",
+            f"把选中的 {len(selected_pairs)} 条复制/更新到全局词条（{scope_text}）吗？\n\n"
+            "全局词条所有游戏档案共用，且优先级高于当前档案；全局命中不会写回当前档案。\n"
+            "不会删除当前档案中的条目，也不会删除未选中的其他全局词条。",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        # 先同步外部修改，再合并（同名全局词条用此次选中的译文覆盖）
+        self.global_cache.reload_if_changed()
+        merged: dict[str, tuple[str, str]] = {}
+        for source, translation in self.global_cache.scope_entries(self._global_scope):
+            merged[normalize_text(source)] = (source, translation)
+        for source, translation in selected_pairs:
+            merged[normalize_text(source)] = (source, translation)
+        count = self.global_cache.save_scope(self._global_scope, list(merged.values()))
+        if callable(self._on_global_changed):
+            self._on_global_changed()
+        QMessageBox.information(
+            self,
+            "升级为全局",
+            f"已把 {len(selected_pairs)} 条写入全局词条（{scope_text}，当前共 {count} 条）。",
+        )
+
     def _save(self) -> None:
         translation_updates: list[tuple[str, str, str]] = []
         pin_updates: list[tuple[str, str, bool]] = []
@@ -415,6 +650,8 @@ class MainWindow(QMainWindow):
             path=profile_path(self._cache_profile),
             max_size=self.config.term_cache_max_entries,
         )
+        # 全局词条：用户手工维护、所有档案共用、程序只读
+        self.global_cache = GlobalCache()
         self.overlay = SubtitleOverlayManager()
         self.worker: PipelineWorker | None = None
         self._running = False
@@ -646,13 +883,21 @@ class MainWindow(QMainWindow):
         cache_status_layout.setSpacing(6)
         self.term_cache_label = QLabel("已缓存 0 条")
         self.term_cache_label.setObjectName("subtitleLabel")
+        self.global_cache_btn = QPushButton("全局词条")
+        self.global_cache_btn.setFixedWidth(104)
+        self.global_cache_btn.setToolTip(
+            "查看/手动添加/修改/删除全局词条（global_cache.json，按语言对保存，所有游戏档案共用）。"
+            "程序与 AI 不会自动修改全局词条；查询时全局优先于当前档案缓存，"
+            "冲突以全局为准，全局命中不会写回当前档案。"
+        )
         self.view_term_cache_btn = QPushButton("查看/编辑")
         self.view_term_cache_btn.setFixedWidth(84)
         self.view_term_cache_btn.setToolTip("查看缓存内容，修改译文，勾选锁定条目或新增自定义条目。")
         self.clear_term_cache_btn = QPushButton("清空缓存")
         self.clear_term_cache_btn.setFixedWidth(76)
-        self.clear_term_cache_btn.setToolTip("清空未锁定的缓存条目；已勾选「锁定」的条目会保留。")
+        self.clear_term_cache_btn.setToolTip("清空未锁定的缓存条目；已勾选「锁定」的条目和全局词条都会保留。")
         cache_status_layout.addWidget(self.term_cache_label, 1)
+        cache_status_layout.addWidget(self.global_cache_btn)
         cache_status_layout.addWidget(self.view_term_cache_btn)
         cache_status_layout.addWidget(self.clear_term_cache_btn)
         self._cache_form.addRow("", cache_status_row)
@@ -680,6 +925,8 @@ class MainWindow(QMainWindow):
             "短词/人名/问候语/日常短语首次出现即缓存，较长句子需在同一运行内重复出现 2 次才写入，避免一次性台词被缓存。"
             "缓存由后台线程异步写入，按通道/模型隔离；超出上限按 LRU 淘汰未锁定条目，"
             "在「查看/编辑」里勾选「锁定」的条目不会被自动清理；「清空缓存」只清未锁定条目。"
+            "全局词条（global_cache.json）由你手动维护、所有档案共用，程序/LLM 不会自动修改；"
+            "查询顺序：内存整句缓存 → 全局词条 → 当前档案缓存 → AI/翻译API，冲突以全局为准。"
             "上下文仅对 AI 通道生效（混合通道中走 AI 的句子生效），关闭后每次只翻译当前句。"
         )
         cache_hint.setObjectName("subtitleLabel")
@@ -815,6 +1062,7 @@ class MainWindow(QMainWindow):
         self.term_cache_check.toggled.connect(self._on_term_cache_toggled)
         self.context_check.toggled.connect(self._on_context_toggled)
         self.clear_term_cache_btn.clicked.connect(self._clear_term_cache)
+        self.global_cache_btn.clicked.connect(self._open_global_cache_dialog)
         self.view_term_cache_btn.clicked.connect(self._open_term_cache_dialog)
         self.profile_combo.currentIndexChanged.connect(self._on_profile_changed)
         self.new_profile_btn.clicked.connect(self._new_profile)
@@ -1031,6 +1279,30 @@ class MainWindow(QMainWindow):
         editable = not self._running and self._cache_profile != DEFAULT_PROFILE
         self.rename_profile_btn.setEnabled(editable)
         self.delete_profile_btn.setEnabled(editable)
+        self._sync_global_cache_fields()
+
+    def _current_language_scope(self) -> str:
+        source = "en"
+        target = "zh-CN"
+        if hasattr(self, "source_combo") and hasattr(self, "target_combo"):
+            source = str(self.source_combo.currentData() or self.config.source_language or "en")
+            target = str(self.target_combo.currentData() or self.config.target_language or "zh-CN")
+        else:
+            source = str(self.config.source_language or "en")
+            target = str(self.config.target_language or "zh-CN")
+        return language_scope(source, target)
+
+    def _sync_global_cache_fields(self) -> None:
+        scope = self._current_language_scope()
+        scope_count = self.global_cache.count_scope(scope)
+        total = self.global_cache.count()
+        self.global_cache_btn.setText(f"全局词条({scope_count})")
+        self.global_cache_btn.setToolTip(
+            f"当前语言对 {_format_language_scope(scope)} 的全局词条 {scope_count} 条（文件内全部 {total} 条）；"
+            f"文件：{self.global_cache.path}。\n"
+            "全局词条由你手动添加/修改/删除，所有游戏档案共用；程序与 AI 不会自动修改。"
+            "查询顺序：内存整句缓存 → 全局词条 → 当前档案缓存 → AI/翻译API；冲突以全局为准，命中不回写当前档案。"
+        )
 
     def _on_term_cache_toggled(self, *_args) -> None:
         self._sync_term_cache_fields()
@@ -1063,6 +1335,25 @@ class MainWindow(QMainWindow):
         self._sync_term_cache_fields()
         self._update_detail("常用句缓存已更新，后续翻译会使用修改后的译文。")
 
+    def _on_global_cache_edited(self) -> None:
+        # 全局词条改动后清空内存整句 LRU，让新词条立即生效（不触碰当前档案文件）
+        self.cache.clear()
+        self._sync_term_cache_fields()
+        self._update_detail("全局词条已更新并立即生效（全局优先于当前档案缓存）。")
+
+    def _open_global_cache_dialog(self) -> None:
+        if self.global_cache.reload_if_changed():
+            self.cache.clear()
+            self._sync_term_cache_fields()
+        dialog = GlobalCacheDialog(
+            self.global_cache,
+            self._current_language_scope(),
+            on_changed=self._on_global_cache_edited,
+            parent=self,
+        )
+        dialog.exec()
+        self._sync_term_cache_fields()
+
     def _open_term_cache_dialog(self) -> None:
         # 打开前先同步磁盘上的外部修改（例如手动编辑 term_cache.json）
         if self.term_cache.reload_if_changed():
@@ -1077,6 +1368,9 @@ class MainWindow(QMainWindow):
             current_prefix,
             on_changed=self._on_term_cache_edited,
             parent=self,
+            global_cache=self.global_cache,
+            global_scope=self._current_language_scope(),
+            on_global_changed=self._on_global_cache_edited,
         )
         dialog.exec()
         self._sync_term_cache_fields()
@@ -1295,6 +1589,7 @@ class MainWindow(QMainWindow):
         )
         self.config = cfg
         self.config.save()
+        self._sync_global_cache_fields()
 
     # ------------------------------------------------------------------ 窗口列表 / 模型列表
     def refresh_windows(self) -> None:
@@ -1473,7 +1768,12 @@ class MainWindow(QMainWindow):
             max_width_ratio=cfg.max_width_ratio,
         )
 
-        worker = PipelineWorker(cfg, cache=self.cache, term_cache=self.term_cache)
+        worker = PipelineWorker(
+            cfg,
+            cache=self.cache,
+            term_cache=self.term_cache,
+            global_cache=self.global_cache,
+        )
         worker.subtitle_ready.connect(self._on_subtitle_ready)
         worker.subtitle_cleared.connect(self._on_subtitle_cleared)
         worker.status_changed.connect(self._on_status_changed)
@@ -1566,20 +1866,27 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 定时刷新覆盖层
     def _check_term_cache_external_change(self) -> None:
-        """每秒最多检查一次 term_cache.json 是否被外部修改；有变化则重载并清空内存 LRU。"""
+        """每秒最多检查一次缓存文件是否被外部修改；有变化则重载并清空内存 LRU。"""
         now = time.monotonic()
         if now - self._last_term_reload_check < 1.0:
             return
         self._last_term_reload_check = now
+        changed_names: list[str] = []
         try:
-            reloaded = self.term_cache.reload_if_changed()
+            if self.term_cache.reload_if_changed():
+                changed_names.append(self.term_cache.path.name)
         except Exception:  # noqa: BLE001
-            _logger.warning("检测缓存在线修改失败", exc_info=True)
-            return
-        if reloaded:
+            _logger.warning("检测档案缓存外部修改失败", exc_info=True)
+        try:
+            if self.global_cache.reload_if_changed():
+                changed_names.append(self.global_cache.path.name)
+        except Exception:  # noqa: BLE001
+            _logger.warning("检测全局缓存外部修改失败", exc_info=True)
+        if changed_names:
             self.cache.clear()
             self._sync_term_cache_fields()
-            self._update_detail("检测到 term_cache.json 被外部修改，已重新加载并清空内存旧译文。")
+            names = "、".join(changed_names)
+            self._update_detail(f"检测到 {names} 被外部修改，已重新加载并清空内存旧译文。")
 
     def _tick(self) -> None:
         self._check_term_cache_external_change()
@@ -1620,7 +1927,9 @@ class MainWindow(QMainWindow):
 
         def run() -> None:
             try:
-                service = TranslationService(cfg, term_cache=self.term_cache)
+                service = TranslationService(
+                    cfg, term_cache=self.term_cache, global_cache=self.global_cache
+                )
                 started = time.perf_counter()
                 service.warmup()
                 warm_s = time.perf_counter() - started

@@ -14,6 +14,7 @@ from pathlib import Path
 import requests
 
 from .config import AppConfig
+from .global_cache import GlobalCache, language_scope
 from .profiles import DEFAULT_PROFILE, ensure_profile_store, profile_path, sanitize_profile_name
 from .providers import (
     api_base_url,
@@ -1523,6 +1524,7 @@ class TranslationService:
         config: AppConfig,
         cache: TranslationCache | None = None,
         term_cache: TermCache | None = None,
+        global_cache: GlobalCache | None = None,
     ) -> None:
         self.config = config
         self.translator = create_translator(config)
@@ -1535,6 +1537,8 @@ class TranslationService:
                 path=profile_path(profile),
                 max_size=getattr(config, "term_cache_max_entries", 300),
             )
+        # 用户手工维护的全局缓存：程序只读，不自动写入、不参与 LRU/清空
+        self.global_cache = global_cache if global_cache is not None else GlobalCache()
         self._attach_glossary()
 
     @property
@@ -1562,10 +1566,37 @@ class TranslationService:
     def _term_cache_active(self) -> bool:
         return self.term_cache is not None and bool(getattr(self.config, "term_cache_enabled", True))
 
+    @property
+    def global_scope(self) -> str:
+        """全局缓存桶键：只按语言对区分，跨游戏档案/模型/通道共用。"""
+        return language_scope(self.config.source_language, self.config.target_language)
+
     def _glossary_for(self, text: str) -> list[tuple[str, str]]:
-        if not self._term_cache_active():
-            return []
-        return self.term_cache.match_terms(self.term_prefix, text)
+        """合并全局词条与当前档案术语（全局优先），供 AI 提示词保持译名一致。"""
+        global_matches: list[tuple[str, str]] = []
+        if self.global_cache is not None:
+            global_matches = [
+                (src, dst)
+                for src, dst in self.global_cache.scope_entries(self.global_scope)
+                if _looks_like_glossary_term(src) and _contains_term(text, src)
+            ]
+        local_matches = (
+            self.term_cache.match_terms(self.term_prefix, text)
+            if self._term_cache_active()
+            else []
+        )
+        seen: set[str] = set()
+        merged: list[tuple[str, str]] = []
+        for matches in (global_matches, local_matches):
+            for src, dst in sorted(matches, key=lambda pair: len(pair[0]), reverse=True):
+                norm = normalize_text(src)
+                if not norm or norm in seen:
+                    continue
+                seen.add(norm)
+                merged.append((src, dst))
+                if len(merged) >= 12:
+                    return merged
+        return merged
 
     def _attach_glossary(self) -> None:
         target = self.translator.ai if isinstance(self.translator, HybridTranslator) else self.translator
@@ -1590,6 +1621,12 @@ class TranslationService:
         """
         if not self._term_cache_active() or not _is_term_like(text) or len(translation) > 120:
             return
+        # 全局缓存已有完全相同词条：全局优先，不把全局译文回写进当前游戏档案
+        if (
+            self.global_cache is not None
+            and self.global_cache.get(self.global_scope, text) is not None
+        ):
+            return
         if self.term_cache.get(self.term_prefix, text) is not None:
             return
         count = self.term_cache.note_occurrence(self.term_prefix, text)
@@ -1609,6 +1646,13 @@ class TranslationService:
             self._remember_context(text, cached)
             self._record_occurrence(text, cached)
             return cached, True, (time.perf_counter() - started) * 1000.0
+        # 用户手工维护的全局词条优先于当前游戏档案；命中只进内存整句 LRU，不写局部/全局文件
+        if self.global_cache is not None:
+            global_cached = self.global_cache.get(self.global_scope, text)
+            if global_cached is not None:
+                self.cache.put(prefix, text, global_cached)
+                self._remember_context(text, global_cached)
+                return global_cached, True, (time.perf_counter() - started) * 1000.0
         if self._term_cache_active():
             term_cached = self.term_cache.get(self.term_prefix, text)
             if term_cached is not None:

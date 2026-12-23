@@ -5,6 +5,8 @@ config.json
 term_cache.json
 term_cache.json.*
 term_cache_backup_*.json
+global_cache.json
+global_cache.json.*
 profiles/
 logs/
 *.log
