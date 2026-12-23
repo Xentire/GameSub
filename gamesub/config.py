@@ -16,6 +16,10 @@ def config_path() -> Path:
     return project_root() / "config.json"
 
 
+def term_cache_path() -> Path:
+    return project_root() / "term_cache.json"
+
+
 def log_dir() -> Path:
     return project_root() / "logs"
 
@@ -45,6 +49,11 @@ class AppConfig:
     # 混合路由：句长 <= hybrid_threshold 走短句通道，否则走另一通道
     hybrid_threshold: int = 24
     hybrid_short_route: str = "api"  # api=短句走翻译 API；ai=短句走 AI
+    # 缓存与上下文
+    term_cache_enabled: bool = True  # 术语/人名小缓存：常用短词译一次后持久化复用
+    term_cache_max_entries: int = 300  # 术语缓存最多保留多少条（LRU 淘汰）
+    context_enabled: bool = False  # 仅 AI 通道：把最近几句对话作为上下文交给模型
+    context_turns: int = 3  # 上下文保留最近几轮（1~8）
     source_language: str = "en"
     target_language: str = "zh-CN"
 
@@ -132,6 +141,8 @@ class AppConfig:
         self.ocr_threads = min(32, max(1, int(self.ocr_threads)))
         self.api_qps = min(50.0, max(0.5, float(self.api_qps)))
         self.hybrid_threshold = min(200, max(4, int(self.hybrid_threshold)))
+        self.term_cache_max_entries = min(2000, max(20, int(self.term_cache_max_entries)))
+        self.context_turns = min(8, max(1, int(self.context_turns)))
         if self.channel_mode not in {"ai", "api", "hybrid"}:
             self.channel_mode = "ai"
         if self.api_provider not in {"tencent", "baidu"}:

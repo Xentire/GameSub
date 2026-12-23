@@ -39,10 +39,17 @@ class PipelineWorker(QThread):
     status_changed = Signal(str)
     error_occurred = Signal(str)
 
-    def __init__(self, config: AppConfig, cache: TranslationCache | None = None, parent=None) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        cache: TranslationCache | None = None,
+        term_cache=None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.config = config
         self._cache = cache or TranslationCache()
+        self._term_cache = term_cache
         self._stop_event = threading.Event()
         self._capture = None
         self._ocr: OcrService | None = None
@@ -245,7 +252,9 @@ class PipelineWorker(QThread):
 
         self.status_changed.emit("正在初始化翻译器…")
         try:
-            self._service = TranslationService(cfg, cache=self._cache)
+            self._service = TranslationService(
+                cfg, cache=self._cache, term_cache=self._term_cache
+            )
             self._service.warmup()
         except Exception as exc:  # noqa: BLE001
             _logger.exception("翻译器初始化失败")

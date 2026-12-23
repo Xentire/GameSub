@@ -1,7 +1,9 @@
 import hashlib
 import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import requests
@@ -20,9 +22,11 @@ from gamesub.translator import (
     OllamaTranslator,
     OpenAICompatTranslator,
     TencentTranslator,
+    TermCache,
     TranslationCache,
     TranslationError,
     TranslationService,
+    _is_term_like,
     _tencent_authorization,
     build_system_prompt,
     create_translator,
@@ -532,6 +536,20 @@ class ProviderConfigTests(unittest.TestCase):
         cfg.clamp()
         self.assertAlmostEqual(cfg.clear_after_s, 0.25)
 
+    def test_cache_and_context_defaults_and_clamp(self):
+        cfg = AppConfig()
+        self.assertTrue(cfg.term_cache_enabled)
+        self.assertFalse(cfg.context_enabled)
+        self.assertEqual(cfg.context_turns, 3)
+        self.assertEqual(cfg.term_cache_max_entries, 300)
+        cfg = AppConfig(term_cache_max_entries=5, context_turns=99)
+        cfg.clamp()
+        self.assertEqual(cfg.term_cache_max_entries, 20)
+        self.assertEqual(cfg.context_turns, 8)
+        cfg = AppConfig(context_turns=0)
+        cfg.clamp()
+        self.assertEqual(cfg.context_turns, 1)
+
     def test_api_provider_presets_have_defaults(self):
         for provider in ("tencent", "baidu"):
             preset = api_provider_preset(provider)
@@ -859,11 +877,245 @@ class ChannelFactoryTests(unittest.TestCase):
         self.assertIn("hybrid|", hybrid_prefix)
 
 
+class TermCacheTests(unittest.TestCase):
+    def test_term_like_filter(self):
+        self.assertTrue(_is_term_like("Nobunaga"))
+        self.assertTrue(_is_term_like("Start Game"))
+        self.assertFalse(_is_term_like("The gate is sealed. Find another way around."))
+        self.assertFalse(_is_term_like("Line one\nLine two"))
+        self.assertFalse(_is_term_like("Score 1200"))
+        self.assertFalse(_is_term_like("Frame 12"))
+
+    def test_put_get_persist_and_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "term_cache.json"
+            cache = TermCache(path=path, max_size=50)
+            self.assertEqual(len(cache), 0)
+            cache.put("en|zh-CN", "Nobunaga", "信长")
+            self.assertEqual(cache.get("en|zh-CN", "nobunaga!"), "信长")
+            self.assertIsNone(cache.get("ja|zh-CN", "Nobunaga"))
+            reloaded = TermCache(path=path, max_size=50)
+            self.assertEqual(reloaded.get("en|zh-CN", "NOBUNAGA"), "信长")
+            reloaded.clear()
+            self.assertEqual(len(reloaded), 0)
+            self.assertIsNone(TermCache(path=path).get("en|zh-CN", "Nobunaga"))
+
+    def test_lru_max_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = TermCache(path=Path(tmp) / "c.json", max_size=20)
+            for i in range(25):
+                cache.put("en|zh-CN", f"Name{i}", f"名字{i}")
+            self.assertEqual(len(cache), 20)
+            self.assertIsNone(cache.get("en|zh-CN", "Name0"))
+            self.assertEqual(cache.get("en|zh-CN", "Name24"), "名字24")
+
+    def test_match_terms_respects_word_boundaries_and_stopwords(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = TermCache(path=Path(tmp) / "c.json")
+            cache.put("en|zh-CN", "Al", "阿尔")
+            cache.put("en|zh-CN", "Alice", "爱丽丝")
+            cache.put("en|zh-CN", "Nobunaga", "信长")
+            cache.put("en|zh-CN", "Start", "开始游戏")
+            matches = cache.match_terms("en|zh-CN", "Start Alice meets Nobunaga near a palace.")
+            self.assertEqual(matches, [("Nobunaga", "信长"), ("Alice", "爱丽丝")])
+
+
+class ServiceTermCacheTests(unittest.TestCase):
+    def test_term_cache_hit_skips_translator_across_channels_and_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "term_cache.json"
+            term_cache = TermCache(path=path)
+            session = FakeSession([FakeResponse(200, {"message": {"content": "信长"}})])
+            translator = OllamaTranslator(config(), session=session)
+            service = TranslationService(config(), cache=TranslationCache(), term_cache=term_cache)
+            service.translator = translator
+            service._attach_glossary()
+            first, cached_first, _ = service.translate("Nobunaga")
+            self.assertEqual(first, "信长")
+            self.assertFalse(cached_first)
+            self.assertEqual(len(session.calls), 1)
+            self.assertEqual(term_cache.get("en|zh-CN", "Nobunaga"), "信长")
+
+            # 新缓存对象（模拟重启）+ 不同通道：术语缓存按语言对复用，不调用翻译器
+            reloaded = TermCache(path=path)
+            api_service = TranslationService(
+                config(channel_mode="api", api_provider="tencent"),
+                cache=TranslationCache(),
+                term_cache=reloaded,
+            )
+            fake = _RecordingTranslator("api", result="不应该调用")
+            api_service.translator = fake
+            second, cached_second, _ = api_service.translate("NOBUNAGA")
+            self.assertEqual(second, "信长")
+            self.assertTrue(cached_second)
+            self.assertEqual(fake.calls, [])
+
+    def test_glossary_hint_injected_for_long_sentence_with_cached_term(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            term_cache = TermCache(path=Path(tmp) / "term_cache.json")
+            term_cache.put("en|zh-CN", "Nobunaga", "信长")
+            session = FakeSession(
+                [FakeResponse(200, {"message": {"content": "信长带着大军来了！"}})]
+            )
+            translator = OllamaTranslator(config(), session=session)
+            service = TranslationService(config(), cache=TranslationCache(), term_cache=term_cache)
+            service.translator = translator
+            service._attach_glossary()
+            result, cached, _ = service.translate("Nobunaga is coming with a huge army!")
+            self.assertEqual(result, "信长带着大军来了！")
+            self.assertFalse(cached)
+            system_prompt = session.calls[0][2]["json"]["messages"][0]["content"]
+            self.assertIn("Nobunaga → 信长", system_prompt)
+            self.assertIsNone(
+                term_cache.get("en|zh-CN", "Nobunaga is coming with a huge army!")
+            )
+
+    def test_term_cache_can_be_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            term_cache = TermCache(path=Path(tmp) / "term_cache.json")
+            term_cache.put("en|zh-CN", "Nobunaga", "信长")
+            service = TranslationService(
+                config(term_cache_enabled=False),
+                cache=TranslationCache(),
+                term_cache=term_cache,
+            )
+            fake = _RecordingTranslator("x", result="新的译文")
+            service.translator = fake
+            result, cached, _ = service.translate("Nobunaga")
+            self.assertEqual(result, "新的译文")
+            self.assertFalse(cached)
+            self.assertEqual(fake.calls, ["Nobunaga"])
+
+
+class ContextTranslationTests(unittest.TestCase):
+    def test_context_off_sends_only_current_line(self):
+        session = FakeSession(
+            [
+                FakeResponse(200, {"message": {"content": "你好"}}),
+                FakeResponse(200, {"message": {"content": "世界"}}),
+            ]
+        )
+        translator = OllamaTranslator(config(context_enabled=False), session=session)
+        translator.translate("Hello")
+        translator.translate("World")
+        for call in session.calls:
+            messages = call[2]["json"]["messages"]
+            self.assertEqual(len(messages), 2)
+            self.assertEqual(messages[0]["role"], "system")
+            self.assertEqual(messages[1]["role"], "user")
+            self.assertNotIn("最近几句对话", messages[0]["content"])
+
+    def test_context_on_includes_history_in_ollama(self):
+        session = FakeSession(
+            [
+                FakeResponse(200, {"message": {"content": "你好"}}),
+                FakeResponse(200, {"message": {"content": "我很好"}}),
+            ]
+        )
+        translator = OllamaTranslator(
+            config(context_enabled=True, context_turns=3), session=session
+        )
+        translator.translate("Hello")
+        translator.translate("How are you?")
+        messages = session.calls[1][2]["json"]["messages"]
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "assistant", "user"])
+        self.assertEqual(messages[1]["content"], "Hello")
+        self.assertEqual(messages[2]["content"], "你好")
+        self.assertEqual(messages[3]["content"], "How are you?")
+        self.assertIn("最近几句对话", messages[0]["content"])
+
+    def test_context_turns_limit(self):
+        session = FakeSession(
+            [FakeResponse(200, {"message": {"content": f"译文{i}"}}) for i in range(5)]
+        )
+        translator = OllamaTranslator(
+            config(context_enabled=True, context_turns=2), session=session
+        )
+        for text in ["One", "Two", "Three", "Four", "Five"]:
+            translator.translate(text)
+        messages = session.calls[-1][2]["json"]["messages"]
+        self.assertEqual(
+            [m["role"] for m in messages],
+            ["system", "user", "assistant", "user", "assistant", "user"],
+        )
+        self.assertEqual(
+            [m["content"] for m in messages[1:5]],
+            ["Three", "译文2", "Four", "译文3"],
+        )
+
+    def test_context_on_includes_history_in_openai_compat(self):
+        session = FakeSession(
+            [
+                FakeResponse(200, {"choices": [{"message": {"content": "你好"}}]}),
+                FakeResponse(200, {"choices": [{"message": {"content": "再见"}}]}),
+            ]
+        )
+        translator = OpenAICompatTranslator(
+            config(
+                engine="deepseek",
+                model="deepseek-flash",
+                openai_api_key="k",
+                context_enabled=True,
+            ),
+            session=session,
+        )
+        translator.translate("Hello")
+        translator.translate("Goodbye")
+        messages = session.calls[1][2]["json"]["messages"]
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "assistant", "user"])
+        self.assertEqual(messages[1]["content"], "Hello")
+        self.assertEqual(messages[2]["content"], "你好")
+
+    def test_context_on_includes_history_in_claude(self):
+        session = FakeSession(
+            [
+                FakeResponse(200, {"content": [{"type": "text", "text": "你好"}]}),
+                FakeResponse(200, {"content": [{"type": "text", "text": "再见"}]}),
+            ]
+        )
+        translator = ClaudeTranslator(
+            config(
+                engine="claude",
+                model="claude-haiku-4-5",
+                openai_api_key="k",
+                context_enabled=True,
+            ),
+            session=session,
+        )
+        translator.translate("Hello")
+        translator.translate("Goodbye")
+        payload = session.calls[1][2]["json"]
+        self.assertIn("最近几句对话", payload["system"])
+        self.assertEqual([m["role"] for m in payload["messages"]], ["user", "assistant", "user"])
+        self.assertEqual(payload["messages"][1]["content"], "你好")
+
+    def test_term_cache_hit_updates_context_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            term_cache = TermCache(path=Path(tmp) / "term_cache.json")
+            term_cache.put("en|zh-CN", "Nobunaga", "信长")
+            session = FakeSession([FakeResponse(200, {"message": {"content": "他来了"}})])
+            translator = OllamaTranslator(config(context_enabled=True), session=session)
+            service = TranslationService(
+                config(context_enabled=True),
+                cache=TranslationCache(),
+                term_cache=term_cache,
+            )
+            service.translator = translator
+            service._attach_glossary()
+            result, cached, _ = service.translate("Nobunaga")
+            self.assertEqual(result, "信长")
+            self.assertTrue(cached)
+            service.translate("He is coming")
+            messages = session.calls[0][2]["json"]["messages"]
+        self.assertEqual(messages[1]["content"], "Nobunaga")
+        self.assertEqual(messages[2]["content"], "信长")
+
+
 class CacheAndServiceTests(unittest.TestCase):
     def test_cache_hit_skips_second_request(self):
         session = FakeSession([FakeResponse(200, {"message": {"content": "守住！"}})])
         translator = OllamaTranslator(config(), session=session)
-        service = TranslationService(config(), cache=TranslationCache())
+        service = TranslationService(config(term_cache_enabled=False), cache=TranslationCache())
         service.translator = translator
         first, cached_first, _ = service.translate("Hold the line!")
         second, cached_second, _ = service.translate("hold the line")

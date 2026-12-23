@@ -45,7 +45,7 @@ from .providers import (
     resolve_api_key,
 )
 from .theme import STYLESHEET
-from .translator import LANGUAGE_CHOICES, TranslationCache, TranslationService
+from .translator import LANGUAGE_CHOICES, TermCache, TranslationCache, TranslationService
 
 _logger = logging.getLogger("gamesub.ui")
 WM_HOTKEY = 0x0312
@@ -84,6 +84,7 @@ class MainWindow(QMainWindow):
 
         self.config = AppConfig.load()
         self.cache = TranslationCache()
+        self.term_cache = TermCache(max_size=self.config.term_cache_max_entries)
         self.overlay = SubtitleOverlayManager()
         self.worker: PipelineWorker | None = None
         self._running = False
@@ -268,6 +269,52 @@ class MainWindow(QMainWindow):
         hybrid_form.addRow("", hybrid_hint)
         root.addWidget(hybrid_group)
 
+        # ---- 缓存与上下文
+        cache_group = QGroupBox("缓存与上下文")
+        self._cache_form = QFormLayout(cache_group)
+        self._cache_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self._cache_form.setHorizontalSpacing(10)
+        self._cache_form.setVerticalSpacing(8)
+
+        self.term_cache_check = QCheckBox("启用术语/人名小缓存（短词译一次后跨通道、跨重启复用）")
+        self.term_cache_check.setToolTip(
+            "人名、菜单项、按钮、短指令等短文本译一次后保存到 term_cache.json；"
+            "再次出现时直接命中缓存，不再请求翻译 API / LLM；长句中出现已缓存术语时，"
+            "会作为术语参考交给 AI 保持译名一致。"
+        )
+        self._cache_form.addRow("术语缓存", self.term_cache_check)
+
+        cache_status_row = QWidget()
+        cache_status_layout = QHBoxLayout(cache_status_row)
+        cache_status_layout.setContentsMargins(0, 0, 0, 0)
+        cache_status_layout.setSpacing(6)
+        self.term_cache_label = QLabel("已缓存 0 条")
+        self.term_cache_label.setObjectName("subtitleLabel")
+        self.clear_term_cache_btn = QPushButton("清空术语缓存")
+        self.clear_term_cache_btn.setFixedWidth(100)
+        cache_status_layout.addWidget(self.term_cache_label, 1)
+        cache_status_layout.addWidget(self.clear_term_cache_btn)
+        self._cache_form.addRow("", cache_status_row)
+
+        self.context_check = QCheckBox("启用上下文翻译（仅 AI 通道：结合最近几句对话按语境翻译）")
+        self.context_check.setToolTip(
+            "开启后会把最近几轮原文和译文一起交给 AI 模型，帮助理解代词、语气和剧情上下文；"
+            "关闭则每次只发送当前这一句，速度最快、token 最省。机器翻译 API 不支持上下文。"
+        )
+        self._cache_form.addRow("上下文", self.context_check)
+        self.context_turns_slider, self.context_turns_label = self._slider_row(
+            self._cache_form, "上下文轮数", 1, 8, 3, " 轮"
+        )
+        self._context_turns_row = self.context_turns_slider.parentWidget()
+        cache_hint = QLabel(
+            "术语缓存适合人名、菜单项、按钮等短文本；长句中的已缓存术语会作为译名参考交给 AI。"
+            "上下文仅对 AI 通道生效（混合通道中走 AI 的句子生效），关闭后每次只翻译当前句。"
+        )
+        cache_hint.setObjectName("subtitleLabel")
+        cache_hint.setWordWrap(True)
+        self._cache_form.addRow("", cache_hint)
+        root.addWidget(cache_group)
+
         # ---- 字幕与性能
         perf_group = QGroupBox("字幕识别与性能")
         perf_form = QFormLayout(perf_group)
@@ -307,7 +354,7 @@ class MainWindow(QMainWindow):
         self.ctx_combo = QComboBox()
         for value in (512, 1024, 2048):
             self.ctx_combo.addItem(f"{value} tokens", value)
-        perf_form.addRow("上下文长度", self.ctx_combo)
+        perf_form.addRow("模型上下文长度", self.ctx_combo)
         root.addWidget(perf_group)
 
         # ---- 字幕样式
@@ -393,6 +440,9 @@ class MainWindow(QMainWindow):
         self.channel_combo.currentIndexChanged.connect(self._on_channel_changed)
         self.api_provider_combo.currentIndexChanged.connect(self._on_api_provider_changed)
         self.hybrid_route_combo.currentIndexChanged.connect(self._on_style_changed)
+        self.term_cache_check.toggled.connect(self._on_term_cache_toggled)
+        self.context_check.toggled.connect(self._on_context_toggled)
+        self.clear_term_cache_btn.clicked.connect(self._clear_term_cache)
         self.mode_combo.currentIndexChanged.connect(self._on_style_changed)
         self.scan_combo.currentIndexChanged.connect(self._on_style_changed)
         self.thinking_combo.currentIndexChanged.connect(self._on_style_changed)
@@ -407,6 +457,7 @@ class MainWindow(QMainWindow):
             self.margin_slider,
             self.api_qps_slider,
             self.hybrid_threshold_slider,
+            self.context_turns_slider,
         ):
             slider.valueChanged.connect(self._on_style_changed)
         self.gpu_combo.currentIndexChanged.connect(self._on_style_changed)
@@ -450,6 +501,9 @@ class MainWindow(QMainWindow):
         self.margin_slider.setValue(int(round(cfg.bottom_margin * 100)))
         self.api_qps_slider.setValue(int(round(cfg.api_qps)))
         self.hybrid_threshold_slider.setValue(int(cfg.hybrid_threshold))
+        self.term_cache_check.setChecked(bool(cfg.term_cache_enabled))
+        self.context_check.setChecked(bool(cfg.context_enabled))
+        self.context_turns_slider.setValue(int(cfg.context_turns))
         if str(cfg.api_provider or "tencent") == "baidu":
             self.api_id_edit.setText(str(cfg.baidu_app_id or ""))
             self.api_key_edit.setText(str(cfg.baidu_api_key or ""))
@@ -472,6 +526,7 @@ class MainWindow(QMainWindow):
         self._sync_api_fields()
         self._sync_channel_fields()
         self._sync_scan_fields()
+        self._sync_term_cache_fields()
         self.overlay.apply_style(
             mode=cfg.subtitle_mode,
             font_size=cfg.font_size,
@@ -566,6 +621,34 @@ class MainWindow(QMainWindow):
         self.api_group.setVisible(use_api)
         self.hybrid_group.setVisible(channel == "hybrid")
         self.models_btn.setVisible(use_ai)
+        self._sync_context_fields()
+
+    def _sync_context_fields(self) -> None:
+        """上下文翻译只对 AI 通道生效；关闭上下文时隐藏轮数设置。"""
+        channel = str(self.channel_combo.currentData() or "ai")
+        use_ai = channel in {"ai", "hybrid"}
+        self.context_check.setEnabled(use_ai)
+        self._cache_form.setRowVisible(
+            self._context_turns_row, use_ai and self.context_check.isChecked()
+        )
+
+    def _sync_term_cache_fields(self) -> None:
+        count = len(self.term_cache)
+        self.term_cache_label.setText(f"已缓存 {count} 条术语/短词")
+        self.clear_term_cache_btn.setEnabled(count > 0 and self.term_cache_check.isChecked())
+
+    def _on_term_cache_toggled(self, *_args) -> None:
+        self._sync_term_cache_fields()
+        self._on_style_changed()
+
+    def _on_context_toggled(self, *_args) -> None:
+        self._sync_context_fields()
+        self._on_style_changed()
+
+    def _clear_term_cache(self) -> None:
+        self.term_cache.clear()
+        self._sync_term_cache_fields()
+        self._update_detail("术语缓存已清空。")
 
     def _on_channel_changed(self, *_args) -> None:
         self._sync_channel_fields()
@@ -602,6 +685,9 @@ class MainWindow(QMainWindow):
         cfg.api_qps = float(self.api_qps_slider.value())
         cfg.hybrid_threshold = int(self.hybrid_threshold_slider.value())
         cfg.hybrid_short_route = str(self.hybrid_route_combo.currentData() or "api")
+        cfg.term_cache_enabled = bool(self.term_cache_check.isChecked())
+        cfg.context_enabled = bool(self.context_check.isChecked())
+        cfg.context_turns = int(self.context_turns_slider.value())
         engine = str(self.engine_combo.currentData() or "ollama")
         cfg.engine = engine
         cfg.subtitle_mode = str(self.mode_combo.currentData() or "bilingual")
@@ -740,6 +826,10 @@ class MainWindow(QMainWindow):
             self.api_qps_slider,
             self.hybrid_route_combo,
             self.hybrid_threshold_slider,
+            self.term_cache_check,
+            self.clear_term_cache_btn,
+            self.context_check,
+            self.context_turns_slider,
             self.engine_combo,
             self.mode_combo,
             self.url_edit,
@@ -815,7 +905,7 @@ class MainWindow(QMainWindow):
             max_width_ratio=cfg.max_width_ratio,
         )
 
-        worker = PipelineWorker(cfg, cache=self.cache)
+        worker = PipelineWorker(cfg, cache=self.cache, term_cache=self.term_cache)
         worker.subtitle_ready.connect(self._on_subtitle_ready)
         worker.subtitle_cleared.connect(self._on_subtitle_cleared)
         worker.status_changed.connect(self._on_status_changed)
@@ -854,6 +944,8 @@ class MainWindow(QMainWindow):
         self.start_btn.style().unpolish(self.start_btn)
         self.start_btn.style().polish(self.start_btn)
         self._set_controls_enabled(True)
+        self._sync_channel_fields()
+        self._sync_term_cache_fields()
         self._set_status("已停止")
         if self.isMinimized():
             self.showNormal()
@@ -883,11 +975,14 @@ class MainWindow(QMainWindow):
             preview_lines.append(f"…另有 {len(items) - 3} 条")
         self.preview_label.setText("\n".join(preview_lines))
         self._set_status(f"运行中 · {len(items)} 条文本")
+        channel_text = self._channel_summary(self._active_config) if self._active_config else ""
+        if self._active_config and self._active_config.context_enabled and self._active_config.channel_mode != "api":
+            channel_text += " · 上下文开启"
         self._update_detail(
             f"OCR {float(payload.get('ocr_ms') or 0):.0f} ms · 翻译 {float(payload.get('trans_ms') or 0):.0f} ms"
-            f"{'（缓存命中）' if payload.get('cached') else ''}"
-            f" · 模型 {self._active_config.model if self._active_config else ''}"
+            f"{'（缓存命中）' if payload.get('cached') else ''} · {channel_text}"
         )
+        self.term_cache_label.setText(f"已缓存 {len(self.term_cache)} 条术语/短词")
 
     def _on_subtitle_cleared(self) -> None:
         self._last_translation = ""
@@ -940,16 +1035,17 @@ class MainWindow(QMainWindow):
 
         def run() -> None:
             try:
-                service = TranslationService(cfg)
+                service = TranslationService(cfg, term_cache=self.term_cache)
                 started = time.perf_counter()
                 service.warmup()
                 warm_s = time.perf_counter() - started
                 started = time.perf_counter()
                 output = service.translator.translate(SAMPLE_TEXT)
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
+                extra = " · 上下文开启" if cfg.context_enabled and cfg.channel_mode != "api" else ""
                 message = (
                     f"测试成功：{SAMPLE_TEXT} → {output}\n"
-                    f"{self._channel_summary(cfg)} · 预热 {warm_s:.1f}s · 单句翻译 {elapsed_ms:.0f} ms"
+                    f"{self._channel_summary(cfg)}{extra} · 预热 {warm_s:.1f}s · 单句翻译 {elapsed_ms:.0f} ms"
                 )
             except Exception as exc:  # noqa: BLE001
                 message = f"测试失败：{exc}"

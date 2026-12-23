@@ -4,14 +4,16 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import threading
 import time
 from collections import OrderedDict
+from pathlib import Path
 
 import requests
 
-from .config import AppConfig
+from .config import AppConfig, term_cache_path
 from .providers import (
     api_base_url,
     api_provider_preset,
@@ -213,7 +215,230 @@ def _looks_like_thinking_rejection(status: int, text: str) -> bool:
     return any(hint in lowered for hint in _THINKING_REJECT_HINTS)
 
 
-class OllamaTranslator:
+_CONTEXT_SYSTEM_HINT = (
+    " 以下是最近几句对话上下文，仅用于理解语境、保持人名与语气一致；"
+    "只输出当前这一句的译文，不要复述或翻译上下文。"
+)
+
+
+def _is_term_like(text: str) -> bool:
+    """判断文本是否适合进入术语/人名小缓存：人名、菜单项、短指令等稳定短文本。"""
+    raw = str(text or "").strip()
+    if not raw or "\n" in raw or len(raw) > 32:
+        return False
+    if any(ch.isdigit() for ch in raw):
+        return False
+    return len(raw.split()) <= 4
+
+
+def _term_glossary_hint(provider, text: str) -> str:
+    if provider is None:
+        return ""
+    try:
+        matches = provider(text) or []
+    except Exception:  # noqa: BLE001
+        _logger.debug("术语匹配失败", exc_info=True)
+        return ""
+    if not matches:
+        return ""
+    pairs = "；".join(f"{src} → {dst}" for src, dst in matches)
+    return f" 术语参考（必须沿用以下译名）：{pairs}。"
+
+
+def _contains_term(text: str, term: str) -> bool:
+    term = str(term or "").strip()
+    if not term:
+        return False
+    if re.search(r"[A-Za-z]", term):
+        pattern = r"(?<![A-Za-z])" + re.escape(term) + r"(?![A-Za-z])"
+        return re.search(pattern, text, flags=re.IGNORECASE) is not None
+    return term in text
+
+
+# 这些常见菜单/UI 短词虽然也会进入术语缓存，但不应作为长句的译名参考，避免误伤普通句子
+_GLOSSARY_STOPWORDS = frozenset(
+    {
+        "start", "continue", "exit", "quit", "options", "option", "settings", "setting",
+        "back", "yes", "ok", "cancel", "save", "load", "auto", "skip", "next", "prev",
+        "previous", "play", "resume", "new", "game", "menu", "help", "credits", "close",
+        "open", "select", "confirm", "return", "apply", "done", "english", "japanese",
+        "volume", "music", "sound", "fullscreen", "window", "retry", "restart", "pause",
+        "inventory", "item", "items", "status", "level", "skill", "skills", "quest",
+        "quests", "map", "chapter", "episode", "prologue", "epilogue", "tutorial",
+        "difficulty", "normal", "easy", "hard", "story", "battle", "fight", "attack",
+        "defend", "wait", "move", "talk", "shop", "gold", "none", "on", "off",
+    }
+)
+
+
+def _looks_like_glossary_term(src: str) -> bool:
+    """只把单个人名/专有名词作为长句的译名参考，避免菜单词误伤普通句子。"""
+    text = str(src or "").strip()
+    if len(normalize_text(text)) < 2:
+        return False
+    if re.search(r"[A-Za-z]", text):
+        if not re.fullmatch(r"[A-Za-z][A-Za-z'\-]*", text):
+            return False
+        if len(normalize_text(text)) < 4:
+            return False
+        return text.casefold() not in _GLOSSARY_STOPWORDS
+    return True
+
+
+class TermCache:
+    """持久化的术语/人名小缓存（跨通道、跨重启复用）。
+
+    只保存短文本（人名、菜单项、按钮、短指令等）的译文；完全相同的短文本
+    再次出现时直接命中，不再请求翻译 API / LLM。文件保存在项目目录
+    term_cache.json（已加入 .gitignore）。
+    """
+
+    def __init__(self, path: Path | None = None, max_size: int = 300) -> None:
+        self.path = Path(path) if path is not None else term_cache_path()
+        self._max_size = max(20, int(max_size or 300))
+        self._lock = threading.Lock()
+        self._data: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            _logger.warning("术语缓存读取失败，忽略：%s", self.path, exc_info=True)
+            return
+        if not isinstance(raw, dict):
+            return
+        loaded: list[tuple[tuple[str, str], tuple[str, str]]] = []
+        for prefix, entries in raw.items():
+            if not isinstance(entries, dict):
+                continue
+            for key, value in entries.items():
+                if isinstance(value, dict):
+                    src = str(value.get("source") or key)
+                    dst = str(value.get("translation") or "")
+                else:
+                    src = str(key)
+                    dst = str(value or "")
+                if not key or not dst:
+                    continue
+                loaded.append(((str(prefix), str(key)), (src, dst)))
+        # 超出上限时保留文件靠后的条目（最近使用的）
+        for key, value in loaded[-self._max_size :]:
+            self._data[key] = value
+
+    def _save_locked(self) -> None:
+        payload: dict[str, dict[str, dict[str, str]]] = {}
+        for (prefix, key), (src, dst) in self._data.items():
+            payload.setdefault(prefix, {})[key] = {"source": src, "translation": dst}
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            _logger.warning("术语缓存写入失败：%s", self.path, exc_info=True)
+
+    def _key(self, prefix: str, text: str) -> tuple[str, str]:
+        return prefix, normalize_text(text)
+
+    def get(self, prefix: str, text: str) -> str | None:
+        key = self._key(prefix, text)
+        with self._lock:
+            value = self._data.get(key)
+            if value is not None:
+                self._data.move_to_end(key)
+            return value[1] if value is not None else None
+
+    def put(self, prefix: str, text: str, translation: str) -> None:
+        source = " ".join(str(text or "").split())
+        target = str(translation or "").strip()
+        if not source or not target:
+            return
+        key = self._key(prefix, source)
+        if not key[1]:
+            return
+        with self._lock:
+            self._data[key] = (source, target)
+            self._data.move_to_end(key)
+            while len(self._data) > self._max_size:
+                self._data.popitem(last=False)
+            self._save_locked()
+
+    def match_terms(self, prefix: str, text: str, limit: int = 12) -> list[tuple[str, str]]:
+        """找出当前文本中出现的已缓存术语（用于给 AI 提示译名）。"""
+        source_text = str(text or "")
+        if not source_text:
+            return []
+        with self._lock:
+            items = list(self._data.items())
+        matches: list[tuple[str, str]] = []
+        for (entry_prefix, _key), (src, dst) in items:
+            if entry_prefix != prefix:
+                continue
+            if not _looks_like_glossary_term(src):
+                continue
+            if _contains_term(source_text, src):
+                matches.append((src, dst))
+        matches.sort(key=lambda pair: len(pair[0]), reverse=True)
+        return matches[:limit]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+            self._save_locked()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+
+class _ContextSupport:
+    """AI 翻译器共用的上下文历史与术语提示。"""
+
+    def _init_context(self) -> None:
+        self.glossary_provider = None
+        self._history: list[tuple[str, str]] = []
+
+    def _context_enabled(self) -> bool:
+        return bool(getattr(self.config, "context_enabled", False))
+
+    def _context_limit(self) -> int:
+        return min(8, max(1, int(getattr(self.config, "context_turns", 3) or 3)))
+
+    def _system_prompt(self, text: str, *, strict: bool, simple: bool) -> str:
+        prompt = build_system_prompt(
+            self.config.source_language,
+            self.config.target_language,
+            strict=strict,
+            simple=simple,
+        )
+        prompt += _term_glossary_hint(getattr(self, "glossary_provider", None), text)
+        if self._context_enabled():
+            prompt += _CONTEXT_SYSTEM_HINT
+        return prompt
+
+    def _history_messages(self) -> list[dict[str, str]]:
+        if not self._context_enabled():
+            return []
+        messages: list[dict[str, str]] = []
+        for src, dst in self._history:
+            messages.append({"role": "user", "content": src})
+            messages.append({"role": "assistant", "content": dst})
+        return messages
+
+    def _remember(self, text: str, translation: str) -> None:
+        if not self._context_enabled():
+            return
+        self._history.append((text, translation))
+        limit = self._context_limit()
+        while len(self._history) > limit or sum(len(a) + len(b) for a, b in self._history) > 600:
+            if len(self._history) <= 1:
+                break
+            self._history.pop(0)
+
+
+class OllamaTranslator(_ContextSupport):
     """通过 Ollama 原生 /api/chat 接口调用本地模型。
 
     原生接口支持 think=false、num_ctx、num_gpu、keep_alive 等参数，
@@ -225,6 +450,7 @@ class OllamaTranslator:
         self.base_url = config.ollama_url.rstrip("/")
         self.session = session or requests.Session()
         self._supports_think: bool | None = None
+        self._init_context()
 
     def _payload(
         self, text: str, *, strict: bool = False, simple: bool = False, thinking: bool = False
@@ -236,23 +462,20 @@ class OllamaTranslator:
         }
         if self.config.num_gpu >= 0:
             options["num_gpu"] = int(self.config.num_gpu)
+        messages = [
+            {
+                "role": "system",
+                "content": self._system_prompt(text, strict=strict, simple=simple),
+            },
+            *self._history_messages(),
+            {"role": "user", "content": text},
+        ]
         payload: dict = {
             "model": self.config.model,
             "stream": False,
             "keep_alive": self.config.keep_alive,
             "options": options,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": build_system_prompt(
-                        self.config.source_language,
-                        self.config.target_language,
-                        strict=strict,
-                        simple=simple,
-                    ),
-                },
-                {"role": "user", "content": text},
-            ],
+            "messages": messages,
         }
         if self._supports_think is not False:
             payload["think"] = bool(thinking)
@@ -291,7 +514,9 @@ class OllamaTranslator:
         return str(data.get("message", {}).get("content", ""))
 
     def translate(self, text: str) -> str:
-        return _translate_validated(self._request, self.config, text)
+        result = _translate_validated(self._request, self.config, text)
+        self._remember(text, result)
+        return result
 
     def warmup(self) -> None:
         # 预热只负责把模型加载进显存/内存，不校验输出语言
@@ -324,7 +549,7 @@ def _extract_openai_content(data: dict) -> str:
     return str(content or "")
 
 
-class OpenAICompatTranslator:
+class OpenAICompatTranslator(_ContextSupport):
     """OpenAI 兼容接口：OpenAI、DeepSeek、通义千问 DashScope、Ollama /v1、LM Studio 等。"""
 
     def __init__(self, config: AppConfig, session: requests.Session | None = None) -> None:
@@ -336,6 +561,7 @@ class OpenAICompatTranslator:
         self.preset = provider_preset(engine)
         self.base_url = api_base_url(engine, config.openai_base_url)
         self.session = session or requests.Session()
+        self._init_context()
 
     def _headers(self) -> dict[str, str]:
         key = resolve_api_key(self.provider, self.config.openai_api_key, self.base_url)
@@ -355,13 +581,9 @@ class OpenAICompatTranslator:
             "messages": [
                 {
                     "role": "system",
-                    "content": build_system_prompt(
-                        self.config.source_language,
-                        self.config.target_language,
-                        strict=strict,
-                        simple=simple,
-                    ),
+                    "content": self._system_prompt(text, strict=strict, simple=simple),
                 },
+                *self._history_messages(),
                 {"role": "user", "content": text},
             ],
         }
@@ -428,7 +650,9 @@ class OpenAICompatTranslator:
             ) from exc
 
     def translate(self, text: str) -> str:
-        return _translate_validated(self._request, self.config, text)
+        result = _translate_validated(self._request, self.config, text)
+        self._remember(text, result)
+        return result
 
     def warmup(self) -> None:
         self._request("Hello.", strict=False, thinking=False)
@@ -448,7 +672,7 @@ class OpenAICompatTranslator:
         return sorted({str(item.get("id", "")).strip() for item in data if item.get("id")}, key=str.casefold)
 
 
-class ClaudeTranslator:
+class ClaudeTranslator(_ContextSupport):
     """Anthropic Claude Messages API（/v1/messages）。"""
 
     def __init__(self, config: AppConfig, session: requests.Session | None = None) -> None:
@@ -456,6 +680,7 @@ class ClaudeTranslator:
         self.preset = provider_preset("claude")
         self.base_url = api_base_url("claude", config.openai_base_url)
         self.session = session or requests.Session()
+        self._init_context()
 
     def _headers(self) -> dict[str, str]:
         key = resolve_api_key("claude", self.config.openai_api_key, self.base_url)
@@ -473,13 +698,11 @@ class ClaudeTranslator:
         payload: dict = {
             "model": self.config.model,
             "max_tokens": 2048 if thinking else 256,
-            "system": build_system_prompt(
-                self.config.source_language,
-                self.config.target_language,
-                strict=strict,
-                simple=simple,
-            ),
-            "messages": [{"role": "user", "content": text}],
+            "system": self._system_prompt(text, strict=strict, simple=simple),
+            "messages": [
+                *self._history_messages(),
+                {"role": "user", "content": text},
+            ],
         }
         if thinking:
             payload["thinking"] = {"type": "enabled", "budget_tokens": 1024}
@@ -538,7 +761,9 @@ class ClaudeTranslator:
         return "".join(parts)
 
     def translate(self, text: str) -> str:
-        return _translate_validated(self._request, self.config, text)
+        result = _translate_validated(self._request, self.config, text)
+        self._remember(text, result)
+        return result
 
     def warmup(self) -> None:
         self._request("Hello.", strict=False, thinking=False)
@@ -950,12 +1175,21 @@ class TranslationCache:
 
 
 class TranslationService:
-    """翻译器 + 缓存的统一入口。"""
+    """翻译器 + 缓存（整句 LRU + 持久化术语/人名小缓存）的统一入口。"""
 
-    def __init__(self, config: AppConfig, cache: TranslationCache | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        cache: TranslationCache | None = None,
+        term_cache: TermCache | None = None,
+    ) -> None:
         self.config = config
         self.translator = create_translator(config)
         self.cache = cache or TranslationCache()
+        self.term_cache = term_cache
+        if self.term_cache is None and getattr(config, "term_cache_enabled", True):
+            self.term_cache = TermCache(max_size=getattr(config, "term_cache_max_entries", 300))
+        self._attach_glossary()
 
     @property
     def cache_prefix(self) -> str:
@@ -970,14 +1204,51 @@ class TranslationService:
             f"{self.config.source_language}|{self.config.target_language}"
         )
 
+    @property
+    def term_prefix(self) -> str:
+        """术语缓存按语言对隔离，不区分通道/服务商，便于跨通道复用同一人名译法。"""
+        return f"{self.config.source_language}|{self.config.target_language}"
+
+    def _term_cache_active(self) -> bool:
+        return self.term_cache is not None and bool(getattr(self.config, "term_cache_enabled", True))
+
+    def _glossary_for(self, text: str) -> list[tuple[str, str]]:
+        if not self._term_cache_active():
+            return []
+        return self.term_cache.match_terms(self.term_prefix, text)
+
+    def _attach_glossary(self) -> None:
+        target = self.translator.ai if isinstance(self.translator, HybridTranslator) else self.translator
+        if hasattr(target, "glossary_provider"):
+            target.glossary_provider = self._glossary_for
+
+    def _remember_context(self, text: str, translation: str) -> None:
+        target = self.translator.ai if isinstance(self.translator, HybridTranslator) else self.translator
+        remember = getattr(target, "_remember", None)
+        if callable(remember):
+            try:
+                remember(text, translation)
+            except Exception:  # noqa: BLE001
+                _logger.debug("更新上下文历史失败", exc_info=True)
+
     def translate(self, text: str) -> tuple[str, bool, float]:
         """返回 (译文, 是否命中缓存, 耗时毫秒)。"""
         started = time.perf_counter()
-        cached = self.cache.get(self.cache_prefix, text)
+        prefix = self.cache_prefix
+        cached = self.cache.get(prefix, text)
         if cached is not None:
+            self._remember_context(text, cached)
             return cached, True, (time.perf_counter() - started) * 1000.0
+        if self._term_cache_active():
+            term_cached = self.term_cache.get(self.term_prefix, text)
+            if term_cached is not None:
+                self.cache.put(prefix, text, term_cached)
+                self._remember_context(text, term_cached)
+                return term_cached, True, (time.perf_counter() - started) * 1000.0
         translation = self.translator.translate(text)
-        self.cache.put(self.cache_prefix, text, translation)
+        self.cache.put(prefix, text, translation)
+        if self._term_cache_active() and _is_term_like(text) and len(translation) <= 40:
+            self.term_cache.put(self.term_prefix, text, translation)
         return translation, False, (time.perf_counter() - started) * 1000.0
 
     def warmup(self) -> None:
