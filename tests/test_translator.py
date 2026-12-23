@@ -1129,6 +1129,48 @@ class ServiceTermCacheTests(unittest.TestCase):
             term_cache.close()
             reloaded.close()
 
+    def test_long_sentence_requires_repeated_occurrence_to_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            term_cache = TermCache(path=Path(tmp) / "term_cache.json")
+            service = TranslationService(
+                config(), cache=TranslationCache(), term_cache=term_cache
+            )
+            fake = _RecordingTranslator("x", result="这是一句只出现一次的长台词。")
+            service.translator = fake
+            service._attach_glossary()
+            text = "This long one-off dialogue line should not be cached immediately."
+            first, cached_first, _ = service.translate(text)
+            self.assertEqual(first, "这是一句只出现一次的长台词。")
+            self.assertFalse(cached_first)
+            self.assertTrue(term_cache.flush(2.0))
+            # 只出现一次的长句不写入持久化缓存
+            self.assertIsNone(term_cache.get(service.term_prefix, text))
+            self.assertEqual(len(term_cache), 0)
+
+            # 第二次出现（命中内存缓存）后才晋升到持久化缓存
+            second, cached_second, _ = service.translate(text)
+            self.assertEqual(second, "这是一句只出现一次的长台词。")
+            self.assertTrue(cached_second)
+            self.assertTrue(term_cache.flush(2.0))
+            self.assertEqual(term_cache.get(service.term_prefix, text), "这是一句只出现一次的长台词。")
+            self.assertEqual(fake.calls, [text])
+            term_cache.close()
+
+    def test_short_term_and_greeting_cached_on_first_occurrence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            term_cache = TermCache(path=Path(tmp) / "term_cache.json")
+            service = TranslationService(
+                config(), cache=TranslationCache(), term_cache=term_cache
+            )
+            service.translator = _RecordingTranslator("x", result="早上好！")
+            service._attach_glossary()
+            service.translate("Good morning!")
+            service.translate("Nobunaga")
+            self.assertTrue(term_cache.flush(2.0))
+            self.assertEqual(term_cache.get(service.term_prefix, "Good morning!"), "早上好！")
+            self.assertEqual(term_cache.get(service.term_prefix, "Nobunaga"), "早上好！")
+            term_cache.close()
+
     def test_dynamic_and_long_text_not_written_to_term_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             term_cache = TermCache(path=Path(tmp) / "term_cache.json")

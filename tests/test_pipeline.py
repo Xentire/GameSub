@@ -32,9 +32,13 @@ class _FakeService:
 
     def __init__(self, mapping: dict[str, str]) -> None:
         self.mapping = mapping
+        self.cached_hits: list[tuple[str, str]] = []
 
     def translate(self, text: str) -> tuple[str, bool, float]:
         return self.mapping[text], False, 1.0
+
+    def note_cached_hit(self, text: str, translation: str) -> None:
+        self.cached_hits.append((text, translation))
 
 
 class ConfigMigrationTests(unittest.TestCase):
@@ -108,6 +112,7 @@ class PipelineStaleResultTests(unittest.TestCase):
         self.assertEqual(len(self.ready), 1)
         self.assertEqual(self.ready[0]["items"][0]["translated"], "你好")
         self.assertTrue(self.ready[0]["partial"])
+        self.assertEqual(self.worker._service.cached_hits, [("Hello", "你好")])
         self.assertIsNotNone(self.worker._pending_job)
 
         # 新场景完全没有缓存：先清空旧译文，避免旧译文盖住新字幕

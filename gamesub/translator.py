@@ -234,6 +234,19 @@ def _is_term_like(text: str) -> bool:
     return len(raw.split()) <= 12
 
 
+def _is_short_term(text: str) -> bool:
+    """短词/人名/问候语/日常短语：首次出现即可进入持久化缓存。"""
+    raw = " ".join(str(text or "").split())
+    if not raw:
+        return False
+    return len(raw) <= 32 and len(raw.split()) <= 4
+
+
+# 较长句子（超过短词阈值）需要至少重复出现这么多次才写入持久化缓存，
+# 避免只出现一次的剧情台词/错译被永久缓存。
+_PERSIST_MIN_OCCURRENCES = 2
+
+
 def _term_glossary_hint(provider, text: str) -> str:
     if provider is None:
         return ""
@@ -328,6 +341,8 @@ class TermCache:
         self._io_lock = threading.Lock()
         # 值格式：(原文, 译文, 是否锁定)；锁定条目不会被 LRU 自动淘汰
         self._data: OrderedDict[tuple[str, str], tuple[str, str, bool]] = OrderedDict()
+        # 本次运行内出现次数：长句需重复出现后才进入持久化缓存（不写入磁盘）
+        self._seen: dict[tuple[str, str], int] = {}
         self._queue: deque[tuple[str, str, str]] = deque()
         self._queue_cond = threading.Condition()
         self._idle_event = threading.Event()
@@ -411,6 +426,18 @@ class TermCache:
             if value is not None:
                 self._data.move_to_end(key)
             return value[1] if value is not None else None
+
+    def note_occurrence(self, prefix: str, text: str) -> int:
+        """记录本次运行中该文本出现的次数，用于判断是否“经常出现”。"""
+        key = self._key(prefix, text)
+        if not key[1]:
+            return 0
+        with self._lock:
+            if len(self._seen) > 4000:
+                self._seen.clear()
+            count = self._seen.get(key, 0) + 1
+            self._seen[key] = count
+            return count
 
     def entries(self) -> list[dict[str, object]]:
         """返回当前所有缓存条目的快照（供查看/编辑窗口使用）。"""
@@ -587,6 +614,7 @@ class TermCache:
                     self._data.pop(key, None)
             else:
                 self._data.clear()
+            self._seen.clear()
             payload = self._build_payload_locked()
         self._write_payload(payload)
 
@@ -1452,6 +1480,25 @@ class TranslationService:
             except Exception:  # noqa: BLE001
                 _logger.debug("更新上下文历史失败", exc_info=True)
 
+    def _record_occurrence(self, text: str, translation: str) -> None:
+        """按出现频率决定是否写入持久化常用句缓存。
+
+        - 短词/人名/问候语/日常短语（≤4 词且 ≤32 字符）：首次出现即可写入；
+        - 较长句子：同一运行内至少出现 2 次才写入，避免只出现一次的剧情台词被缓存；
+        - 写缓存始终在后台异步进行，不阻塞当前译文显示。
+        """
+        if not self._term_cache_active() or not _is_term_like(text) or len(translation) > 120:
+            return
+        if self.term_cache.get(self.term_prefix, text) is not None:
+            return
+        count = self.term_cache.note_occurrence(self.term_prefix, text)
+        if _is_short_term(text) or count >= _PERSIST_MIN_OCCURRENCES:
+            self.term_cache.put_async(self.term_prefix, text, translation)
+
+    def note_cached_hit(self, text: str, translation: str) -> None:
+        """流水线整句缓存命中时调用：累计出现次数，重复出现的长句才晋升到持久化缓存。"""
+        self._record_occurrence(text, translation)
+
     def translate(self, text: str) -> tuple[str, bool, float]:
         """返回 (译文, 是否命中缓存, 耗时毫秒)。"""
         started = time.perf_counter()
@@ -1459,6 +1506,7 @@ class TranslationService:
         cached = self.cache.get(prefix, text)
         if cached is not None:
             self._remember_context(text, cached)
+            self._record_occurrence(text, cached)
             return cached, True, (time.perf_counter() - started) * 1000.0
         if self._term_cache_active():
             term_cached = self.term_cache.get(self.term_prefix, text)
@@ -1468,9 +1516,7 @@ class TranslationService:
                 return term_cached, True, (time.perf_counter() - started) * 1000.0
         translation = self.translator.translate(text)
         self.cache.put(prefix, text, translation)
-        if self._term_cache_active() and _is_term_like(text) and len(translation) <= 120:
-            # 后台异步写缓存：当前帧译文先返回显示，不等待磁盘写入
-            self.term_cache.put_async(self.term_prefix, text, translation)
+        self._record_occurrence(text, translation)
         return translation, False, (time.perf_counter() - started) * 1000.0
 
     def warmup(self) -> None:

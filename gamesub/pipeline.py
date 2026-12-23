@@ -177,6 +177,9 @@ class PipelineWorker(QThread):
         for block in blocks:
             key = normalize_text(block.text)
             cached = self._cache.get(prefix, block.text)
+            if cached is not None:
+                # 整句缓存命中也会累计出现次数：重复出现的长句才晋升到持久化缓存
+                self._service.note_cached_hit(block.text, cached)
             entries.append(
                 {
                     "key": key,
