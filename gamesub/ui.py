@@ -11,12 +11,15 @@ from dataclasses import replace
 from PySide6.QtCore import QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFormLayout,
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -24,6 +27,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -45,7 +50,13 @@ from .providers import (
     resolve_api_key,
 )
 from .theme import STYLESHEET
-from .translator import LANGUAGE_CHOICES, TermCache, TranslationCache, TranslationService
+from .translator import (
+    LANGUAGE_CHOICES,
+    TermCache,
+    TranslationCache,
+    TranslationService,
+    term_cache_prefix,
+)
 
 _logger = logging.getLogger("gamesub.ui")
 WM_HOTKEY = 0x0312
@@ -68,6 +79,213 @@ def _make_icon() -> QIcon:
     painter.drawText(QRect(0, 0, 64, 64), Qt.AlignmentFlag.AlignCenter, "译")
     painter.end()
     return QIcon(pixmap)
+
+
+def _format_cache_scope(prefix: str) -> str:
+    """把缓存前缀格式化成便于阅读的“语言对 · 通道/模型”。"""
+    raw = str(prefix or "")
+    parts = raw.split("|")
+    if len(parts) >= 7:
+        src, tgt, channel, engine, _base, model, provider = parts[:7]
+        lang = f"{src}→{tgt}"
+        if channel == "ai":
+            return f"{lang} · AI · {engine} · {model}"
+        if channel == "api":
+            return f"{lang} · 翻译API · {provider}"
+        return f"{lang} · 混合 · {engine}/{model} · {provider}"
+    return raw
+
+
+class TermCacheDialog(QDialog):
+    """查看/编辑持久化常用句缓存：可直接修改译文、删除条目或新增当前模型条目。"""
+
+    def __init__(
+        self,
+        term_cache: TermCache,
+        current_prefix: str,
+        on_changed=None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.term_cache = term_cache
+        self._current_prefix = current_prefix
+        self._on_changed = on_changed
+        self._all_entries: list[dict[str, str]] = []
+        self.setWindowTitle("常用句/术语缓存")
+        self.resize(820, 560)
+        self.setModal(True)
+        self._build_ui()
+        self._reload()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        top = QHBoxLayout()
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("搜索原文或译文…")
+        self.search_edit.textChanged.connect(self._apply_filter)
+        top.addWidget(self.search_edit, 1)
+        self.scope_combo = QComboBox()
+        self.scope_combo.addItem("全部范围", "all")
+        self.scope_combo.addItem("仅当前模型/通道", "current")
+        self.scope_combo.currentIndexChanged.connect(self._apply_filter)
+        top.addWidget(self.scope_combo)
+        layout.addLayout(top)
+
+        scope_text = _format_cache_scope(self._current_prefix)
+        hint = QLabel(
+            f"当前范围：{scope_text}。双击「译文」单元格即可修改，改完点「保存修改」立即生效："
+            "精确相同的文本会直接使用你改后的译文（AI / 翻译 API 通道都生效）；"
+            "AI 长句中出现已缓存的单词/人名术语时也会作为译名参考。"
+        )
+        hint.setObjectName("subtitleLabel")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["范围（模型/通道）", "原文", "译文（双击修改）"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.DoubleClicked
+            | QAbstractItemView.EditTrigger.EditKeyPressed
+            | QAbstractItemView.EditTrigger.AnyKeyPressed
+        )
+        self.table.verticalHeader().setVisible(False)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.table, 1)
+
+        buttons = QHBoxLayout()
+        self.add_btn = QPushButton("新增当前模型条目")
+        self.add_btn.clicked.connect(self._add_row)
+        self.delete_btn = QPushButton("删除选中")
+        self.delete_btn.clicked.connect(self._delete_selected)
+        self.refresh_btn = QPushButton("刷新")
+        self.refresh_btn.clicked.connect(self._reload)
+        self.save_btn = QPushButton("保存修改")
+        self.save_btn.setDefault(True)
+        self.save_btn.clicked.connect(self._save)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        buttons.addWidget(self.add_btn)
+        buttons.addWidget(self.delete_btn)
+        buttons.addWidget(self.refresh_btn)
+        buttons.addStretch(1)
+        buttons.addWidget(self.save_btn)
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+    def _reload(self) -> None:
+        self.term_cache.flush(2.0)
+        entries = self.term_cache.entries()
+        entries.sort(key=lambda item: (item["prefix"], item["source"].casefold()))
+        self._all_entries = entries
+        self._apply_filter()
+
+    def _apply_filter(self, *_args) -> None:
+        query = self.search_edit.text().strip().casefold()
+        only_current = self.scope_combo.currentData() == "current"
+        rows = []
+        for entry in self._all_entries:
+            if only_current and entry["prefix"] != self._current_prefix:
+                continue
+            if query and query not in entry["source"].casefold() and query not in entry["translation"].casefold():
+                continue
+            rows.append(entry)
+
+        self.table.setRowCount(0)
+        for row, entry in enumerate(rows):
+            self.table.insertRow(row)
+            scope_item = QTableWidgetItem(_format_cache_scope(entry["prefix"]))
+            scope_item.setToolTip(entry["prefix"])
+            scope_item.setFlags(scope_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            source_item = QTableWidgetItem(entry["source"])
+            source_item.setFlags(source_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            source_item.setData(Qt.ItemDataRole.UserRole, entry["prefix"])
+            source_item.setData(Qt.ItemDataRole.UserRole + 1, entry["source"])
+            trans_item = QTableWidgetItem(entry["translation"])
+            trans_item.setData(Qt.ItemDataRole.UserRole, entry["translation"])
+            self.table.setItem(row, 0, scope_item)
+            self.table.setItem(row, 1, source_item)
+            self.table.setItem(row, 2, trans_item)
+        self.table.resizeRowsToContents()
+
+    def _add_row(self) -> None:
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        scope_item = QTableWidgetItem(_format_cache_scope(self._current_prefix))
+        scope_item.setToolTip(self._current_prefix)
+        scope_item.setFlags(scope_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        source_item = QTableWidgetItem("")
+        source_item.setData(Qt.ItemDataRole.UserRole, self._current_prefix)
+        source_item.setData(Qt.ItemDataRole.UserRole + 1, "")
+        trans_item = QTableWidgetItem("")
+        self.table.setItem(row, 0, scope_item)
+        self.table.setItem(row, 1, source_item)
+        self.table.setItem(row, 2, trans_item)
+        self.table.setCurrentCell(row, 1)
+        self.table.editItem(source_item)
+
+    def _delete_selected(self) -> None:
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(self, "删除缓存", "请先选中要删除的行。")
+            return
+        if QMessageBox.question(
+            self,
+            "删除缓存",
+            f"确定删除选中的 {len(rows)} 条缓存吗？删除后这些文本会重新请求翻译。",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        removed = 0
+        self.term_cache.flush(2.0)
+        for row in rows:
+            source_item = self.table.item(row, 1)
+            if source_item is None:
+                continue
+            prefix = source_item.data(Qt.ItemDataRole.UserRole) or self._current_prefix
+            source = source_item.text().strip()
+            if source and self.term_cache.remove(prefix, source):
+                removed += 1
+        if removed and callable(self._on_changed):
+            self._on_changed()
+        self._reload()
+
+    def _save(self) -> None:
+        updates: list[tuple[str, str, str]] = []
+        for row in range(self.table.rowCount()):
+            source_item = self.table.item(row, 1)
+            trans_item = self.table.item(row, 2)
+            if source_item is None or trans_item is None:
+                continue
+            prefix = source_item.data(Qt.ItemDataRole.UserRole) or self._current_prefix
+            source = source_item.text().strip()
+            translation = trans_item.text().strip()
+            if not source and not translation:
+                continue
+            if not source or not translation:
+                QMessageBox.warning(
+                    self, "保存失败", f"第 {row + 1} 行的原文或译文为空，请补全后再保存。"
+                )
+                self.table.setCurrentCell(row, 1 if not source else 2)
+                return
+            original = trans_item.data(Qt.ItemDataRole.UserRole)
+            if original is None or translation != original:
+                updates.append((prefix, source, translation))
+        if not updates:
+            QMessageBox.information(self, "保存修改", "没有需要保存的修改。")
+            return
+        # 先等待后台异步队列落盘，避免旧的异步写入覆盖刚编辑的译文
+        self.term_cache.flush(2.0)
+        for prefix, source, translation in updates:
+            self.term_cache.put(prefix, source, translation)
+        if callable(self._on_changed):
+            self._on_changed()
+        self._reload()
+        QMessageBox.information(self, "保存修改", f"已保存 {len(updates)} 条修改。")
 
 
 class MainWindow(QMainWindow):
@@ -280,7 +498,7 @@ class MainWindow(QMainWindow):
         self.term_cache_check.setToolTip(
             "人名、菜单项、按钮、问候语、常用短句等稳定文本译一次后由后台线程保存到 term_cache.json；"
             "再次出现时直接命中缓存，不再请求翻译 API / LLM；缓存按通道/模型隔离，避免弱模型错译污染强模型；"
-            "长句中出现已缓存术语时会作为术语参考交给 AI 保持译名一致。发现错译可点下方按钮清空缓存。"
+            "长句中出现已缓存术语时会作为术语参考交给 AI 保持译名一致。发现错译可点下方「查看/编辑」修改或清空缓存。"
         )
         self._cache_form.addRow("常用句缓存", self.term_cache_check)
 
@@ -290,9 +508,13 @@ class MainWindow(QMainWindow):
         cache_status_layout.setSpacing(6)
         self.term_cache_label = QLabel("已缓存 0 条")
         self.term_cache_label.setObjectName("subtitleLabel")
-        self.clear_term_cache_btn = QPushButton("清空术语缓存")
-        self.clear_term_cache_btn.setFixedWidth(100)
+        self.view_term_cache_btn = QPushButton("查看/编辑")
+        self.view_term_cache_btn.setFixedWidth(84)
+        self.view_term_cache_btn.setToolTip("查看缓存内容，修改不准确的译文，或新增自定义条目。")
+        self.clear_term_cache_btn = QPushButton("清空缓存")
+        self.clear_term_cache_btn.setFixedWidth(76)
         cache_status_layout.addWidget(self.term_cache_label, 1)
+        cache_status_layout.addWidget(self.view_term_cache_btn)
         cache_status_layout.addWidget(self.clear_term_cache_btn)
         self._cache_form.addRow("", cache_status_row)
 
@@ -307,8 +529,8 @@ class MainWindow(QMainWindow):
         )
         self._context_turns_row = self.context_turns_slider.parentWidget()
         cache_hint = QLabel(
-            "常用句缓存由后台线程异步写入，不影响当前译文显示；按通道/模型隔离，"
-            "发现小模型错译被缓存时点「清空常用句缓存」重新学习。"
+            "常用句缓存由后台线程异步写入，不影响当前译文显示；按通道/模型隔离。"
+            "发现错译可点「查看/编辑」直接修改或「清空缓存」重新学习。"
             "上下文仅对 AI 通道生效（混合通道中走 AI 的句子生效），关闭后每次只翻译当前句。"
         )
         cache_hint.setObjectName("subtitleLabel")
@@ -444,6 +666,7 @@ class MainWindow(QMainWindow):
         self.term_cache_check.toggled.connect(self._on_term_cache_toggled)
         self.context_check.toggled.connect(self._on_context_toggled)
         self.clear_term_cache_btn.clicked.connect(self._clear_term_cache)
+        self.view_term_cache_btn.clicked.connect(self._open_term_cache_dialog)
         self.mode_combo.currentIndexChanged.connect(self._on_style_changed)
         self.scan_combo.currentIndexChanged.connect(self._on_style_changed)
         self.thinking_combo.currentIndexChanged.connect(self._on_style_changed)
@@ -637,6 +860,7 @@ class MainWindow(QMainWindow):
         count = len(self.term_cache)
         self.term_cache_label.setText(f"已缓存 {count} 条常用句/术语")
         self.clear_term_cache_btn.setEnabled(count > 0 and self.term_cache_check.isChecked())
+        self.view_term_cache_btn.setEnabled(True)
 
     def _on_term_cache_toggled(self, *_args) -> None:
         self._sync_term_cache_fields()
@@ -648,8 +872,29 @@ class MainWindow(QMainWindow):
 
     def _clear_term_cache(self) -> None:
         self.term_cache.clear()
+        self.cache.clear()
         self._sync_term_cache_fields()
-        self._update_detail("术语缓存已清空。")
+        self._update_detail("常用句缓存已清空。")
+
+    def _on_term_cache_edited(self) -> None:
+        # 修改/删除缓存后清空内存中的整句 LRU，避免继续返回旧译文
+        self.cache.clear()
+        self._sync_term_cache_fields()
+        self._update_detail("常用句缓存已更新，后续翻译会使用修改后的译文。")
+
+    def _open_term_cache_dialog(self) -> None:
+        try:
+            current_prefix = term_cache_prefix(self._collect_config())
+        except Exception:  # noqa: BLE001
+            current_prefix = term_cache_prefix(self.config)
+        dialog = TermCacheDialog(
+            self.term_cache,
+            current_prefix,
+            on_changed=self._on_term_cache_edited,
+            parent=self,
+        )
+        dialog.exec()
+        self._sync_term_cache_fields()
 
     def _on_channel_changed(self, *_args) -> None:
         self._sync_channel_fields()

@@ -933,6 +933,36 @@ class TermCacheTests(unittest.TestCase):
             matches = cache.match_terms("en|zh-CN", "Start Alice meets Nobunaga near a palace.")
             self.assertEqual(matches, [("Nobunaga", "信长"), ("Alice", "爱丽丝")])
 
+    def test_match_terms_supports_multiword_names_and_rejects_phrases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = TermCache(path=Path(tmp) / "c.json")
+            cache.put("en|zh-CN", "Nobunaga Oda", "织田信长")
+            cache.put("en|zh-CN", "Good morning", "早上好")
+            cache.put("en|zh-CN", "Hold the line", "守住")
+            matches = cache.match_terms("en|zh-CN", "Nobunaga Oda met his allies.")
+            self.assertEqual(matches, [("Nobunaga Oda", "织田信长")])
+
+    def test_entries_and_remove(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            cache = TermCache(path=path)
+            cache.put("en|zh-CN|ai|ollama|u|m|tencent", "Nobunaga", "信长")
+            cache.put("en|zh-CN|ai|ollama|u|m|tencent", "Good morning!", "早上好！")
+            entries = cache.entries()
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(
+                {(e["source"], e["translation"]) for e in entries},
+                {("Nobunaga", "信长"), ("Good morning!", "早上好！")},
+            )
+            self.assertTrue(cache.remove("en|zh-CN|ai|ollama|u|m|tencent", "nobunaga"))
+            self.assertFalse(cache.remove("en|zh-CN|ai|ollama|u|m|tencent", "missing"))
+            self.assertEqual(len(cache.entries()), 1)
+            reloaded = TermCache(path=path)
+            self.assertIsNone(reloaded.get("en|zh-CN|ai|ollama|u|m|tencent", "Nobunaga"))
+            self.assertEqual(
+                reloaded.get("en|zh-CN|ai|ollama|u|m|tencent", "Good morning!"), "早上好！"
+            )
+
 
 class ServiceTermCacheTests(unittest.TestCase):
     def test_term_cache_hit_skips_translator_after_restart(self):
@@ -1054,6 +1084,31 @@ class ServiceTermCacheTests(unittest.TestCase):
             self.assertIsNone(term_cache.get(service.term_prefix, "Frame 42"))
             self.assertIsNone(term_cache.get(service.term_prefix, " ".join(["word"] * 13)))
             self.assertEqual(len(term_cache), 0)
+            term_cache.close()
+
+    def test_edited_cache_translation_used_immediately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            term_cache = TermCache(path=Path(tmp) / "term_cache.json")
+            service = TranslationService(
+                config(), cache=TranslationCache(), term_cache=term_cache
+            )
+            service.translator = _RecordingTranslator("first", result="旧译文")
+            service._attach_glossary()
+            service.translate("Nobunaga")
+            self.assertTrue(term_cache.flush(2.0))
+
+            service.translator = _RecordingTranslator("second", result="不应该调用")
+            cached_text, cached, _ = service.translate("Nobunaga")
+            self.assertEqual(cached_text, "旧译文")
+            self.assertTrue(cached)
+
+            # 模拟在缓存编辑窗口里改成正确译文：保存后清空内存 LRU，立即生效
+            term_cache.put(service.term_prefix, "Nobunaga", "信长")
+            service.cache.clear()
+            edited, cached_again, _ = service.translate("Nobunaga")
+            self.assertEqual(edited, "信长")
+            self.assertTrue(cached_again)
+            self.assertEqual(service.translator.calls, [])
             term_cache.close()
 
     def test_glossary_hint_injected_for_long_sentence_with_cached_term(self):

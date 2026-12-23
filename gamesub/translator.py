@@ -272,21 +272,42 @@ _GLOSSARY_STOPWORDS = frozenset(
         "defend", "wait", "move", "talk", "shop", "gold", "none", "on", "off",
         "hello", "hi", "hey", "thanks", "thank", "please", "sorry", "goodbye", "bye",
         "morning", "afternoon", "evening", "night", "welcome", "farewell", "greetings",
+        "a", "an", "the", "to", "of", "in", "at", "for", "with", "from", "by", "as",
+        "and", "or", "but", "if", "so", "than", "too", "very", "just", "not", "no",
+        "is", "are", "was", "were", "be", "been", "being", "am", "do", "does", "did",
+        "have", "has", "had", "can", "could", "will", "would", "should", "may", "might",
+        "must", "i", "me", "my", "you", "your", "he", "him", "his", "she", "her", "it",
+        "its", "we", "us", "our", "they", "them", "their", "this", "that", "these",
+        "those", "there", "here", "what", "which", "who", "whom", "whose", "when",
+        "where", "why", "how", "all", "any", "some", "more", "most", "up", "down",
+        "out", "over", "under", "again", "then", "once", "about", "into", "through",
+        "during", "before", "after", "above", "below", "between", "each", "few", "other",
+        "such", "own", "same", "only", "both", "until", "while", "because", "though",
+        "although", "yet", "still", "also", "even", "ever", "never", "always", "often",
+        "sometimes", "now", "well", "oh", "ah", "um", "uh", "hm", "hmm", "yeah", "yep",
+        "nope",
     }
 )
 
 
 def _looks_like_glossary_term(src: str) -> bool:
-    """只把单个人名/专有名词作为长句的译名参考，避免菜单词误伤普通句子。"""
+    """把单个人名/专有名词（最多 3 个词）作为长句的译名参考，避免菜单词/整句误伤。"""
     text = str(src or "").strip()
-    if len(normalize_text(text)) < 2:
+    norm = normalize_text(text)
+    if len(norm) < 3:
         return False
     if re.search(r"[A-Za-z]", text):
-        if not re.fullmatch(r"[A-Za-z][A-Za-z'\-]*", text):
+        words = text.split()
+        if not (1 <= len(words) <= 3):
             return False
-        if len(normalize_text(text)) < 4:
-            return False
-        return text.casefold() not in _GLOSSARY_STOPWORDS
+        for word in words:
+            if not re.fullmatch(r"[A-Za-z][A-Za-z'\-]*", word):
+                return False
+            if len(word) < 2:
+                return False
+            if word.casefold() in _GLOSSARY_STOPWORDS:
+                return False
+        return True
     return True
 
 
@@ -369,6 +390,29 @@ class TermCache:
             if value is not None:
                 self._data.move_to_end(key)
             return value[1] if value is not None else None
+
+    def entries(self) -> list[dict[str, str]]:
+        """返回当前所有缓存条目的快照（供查看/编辑窗口使用）。"""
+        with self._lock:
+            return [
+                {
+                    "prefix": prefix,
+                    "key": key,
+                    "source": src,
+                    "translation": dst,
+                }
+                for (prefix, key), (src, dst) in self._data.items()
+            ]
+
+    def remove(self, prefix: str, text: str) -> bool:
+        """删除单条缓存并立即落盘。"""
+        key = self._key(prefix, text)
+        with self._lock:
+            existed = self._data.pop(key, None) is not None
+            payload = self._build_payload_locked() if existed else None
+        if payload is not None:
+            self._write_payload(payload)
+        return existed
 
     def put(self, prefix: str, text: str, translation: str) -> None:
         source = " ".join(str(text or "").split())
@@ -1269,6 +1313,21 @@ class TranslationCache:
             self._data.clear()
 
 
+def translator_scope(config: AppConfig) -> str:
+    """当前翻译通道/引擎/模型的身份，用于隔离持久化缓存。"""
+    engine = str(config.engine or "ollama")
+    base = config.ollama_url if engine == "ollama" else config.openai_base_url
+    channel = str(getattr(config, "channel_mode", "ai") or "ai")
+    api_provider = str(getattr(config, "api_provider", "tencent") or "tencent")
+    model = str(config.model or "")
+    return f"{channel}|{engine}|{base}|{model}|{api_provider}"
+
+
+def term_cache_prefix(config: AppConfig) -> str:
+    """常用句/术语缓存前缀：语言对 + 通道/模型，避免弱模型错译污染强模型。"""
+    return f"{config.source_language}|{config.target_language}|{translator_scope(config)}"
+
+
 class TranslationService:
     """翻译器 + 缓存（整句 LRU + 持久化常用短句/术语小缓存）的统一入口。"""
 
@@ -1301,18 +1360,12 @@ class TranslationService:
 
     @property
     def _translator_scope(self) -> str:
-        """当前翻译通道/引擎/模型的身份，用于隔离持久化缓存。"""
-        engine = str(self.config.engine or "ollama")
-        base = self.config.ollama_url if engine == "ollama" else self.config.openai_base_url
-        channel = str(getattr(self.config, "channel_mode", "ai") or "ai")
-        api_provider = str(getattr(self.config, "api_provider", "tencent") or "tencent")
-        model = str(self.config.model or "")
-        return f"{channel}|{engine}|{base}|{model}|{api_provider}"
+        return translator_scope(self.config)
 
     @property
     def term_prefix(self) -> str:
         """常用句/术语缓存按语言对 + 通道/模型隔离，避免弱模型错译污染强模型。"""
-        return f"{self.config.source_language}|{self.config.target_language}|{self._translator_scope}"
+        return term_cache_prefix(self.config)
 
     def _term_cache_active(self) -> bool:
         return self.term_cache is not None and bool(getattr(self.config, "term_cache_enabled", True))

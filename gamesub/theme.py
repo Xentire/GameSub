@@ -1,9 +1,14 @@
 STYLESHEET = """
 QMainWindow, QWidget#central, QWidget#scrollContent { background: #15171c; }
+QDialog { background: #15171c; }
 QScrollArea { background: #15171c; border: none; }
 QScrollBar:vertical { background: #15171c; width: 8px; margin: 0; }
 QScrollBar::handle:vertical { background: #343c4c; border-radius: 4px; min-height: 30px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QTableWidget { background: #1e222a; color: #e6e8ee; gridline-color: #2a2f3a; border: 1px solid #303747; border-radius: 6px; selection-background-color: #2f5d9e; selection-color: #ffffff; }
+QTableWidget::item { padding: 4px 6px; }
+QTableWidget::item:selected { background: #2f5d9e; color: #ffffff; }
+QHeaderView::section { background: #262c38; color: #b9c2d0; border: none; border-bottom: 1px solid #343c4c; padding: 5px 6px; font-weight: 600; }
 QLabel { color: #e6e8ee; font-size: 13px; }
 QLabel#titleLabel { font-size: 20px; font-weight: 700; color: #ffffff; }
 QLabel#subtitleLabel { color: #9aa3b2; font-size: 12px; }
