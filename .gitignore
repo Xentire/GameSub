@@ -3,9 +3,9 @@ __pycache__/
 *.pyc
 config.json
 term_cache.json
-term_cache.json.tmp
-term_cache.json.bak
+term_cache.json.*
 term_cache_backup_*.json
+profiles/
 logs/
 *.log
 .pytest_cache/

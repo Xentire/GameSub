@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import re
 import threading
 import time
 from ctypes import wintypes
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -37,6 +39,16 @@ from . import version, windows
 from .config import AppConfig
 from .overlay import SubtitleOverlayManager
 from .pipeline import PipelineWorker
+from .profiles import (
+    DEFAULT_PROFILE,
+    create_profile,
+    delete_profile,
+    ensure_profile_store,
+    list_profiles,
+    profile_path,
+    rename_profile,
+    sanitize_profile_name,
+)
 from .providers import (
     API_PROVIDER_ORDER,
     API_PROVIDER_PRESETS,
@@ -147,11 +159,11 @@ class TermCacheDialog(QDialog):
 
         scope_text = _format_cache_scope(self._current_prefix, self._current_prefix)
         hint = QLabel(
-            f"当前生效范围：{scope_text}。默认只显示当前生效的缓存条目——"
+            f"当前缓存档案：{self.term_cache.path.name}。当前生效范围：{scope_text}。默认只显示当前生效的缓存条目——"
             "改译文请务必改在这里显示的条目；旧格式（全局）和其他模型/通道的条目当前配置不会读取。\n"
             "双击「译文」单元格即可修改，改完点「保存修改」立即生效；勾选「锁定」的条目不会被 LRU 自动淘汰，"
             "也不会被「清空缓存」清掉。精确相同的文本会直接使用你改后的译文（AI / 翻译 API 通道都生效）；"
-            "AI 长句中出现已缓存的单词/人名术语时也会作为译名参考。"
+            "AI 翻译的句子中出现已缓存的单词/人名术语时会作为译名参考（不限句长）。"
         )
         hint.setObjectName("subtitleLabel")
         hint.setWordWrap(True)
@@ -392,7 +404,17 @@ class MainWindow(QMainWindow):
 
         self.config = AppConfig.load()
         self.cache = TranslationCache()
-        self.term_cache = TermCache(max_size=self.config.term_cache_max_entries)
+        ensure_profile_store()
+        self._cache_profile = self._normalize_profile(self.config.cache_profile)
+        if not profile_path(self._cache_profile).exists():
+            self._cache_profile = DEFAULT_PROFILE
+        if not profile_path(self._cache_profile).exists():
+            list_profiles()  # 确保默认档案存在
+        self.config.cache_profile = self._cache_profile
+        self.term_cache = TermCache(
+            path=profile_path(self._cache_profile),
+            max_size=self.config.term_cache_max_entries,
+        )
         self.overlay = SubtitleOverlayManager()
         self.worker: PipelineWorker | None = None
         self._running = False
@@ -587,12 +609,36 @@ class MainWindow(QMainWindow):
 
         self.term_cache_check = QCheckBox("启用常用短句/术语小缓存（后台异步写入，同模型重启后复用）")
         self.term_cache_check.setToolTip(
-            "人名、菜单项、问候语、日常短语等短文本（≤4 词且 ≤32 字符）译一次后由后台线程保存到 term_cache.json；"
-            "较长句子需要同一运行内重复出现至少 2 次才写入，避免只出现一次的台词被缓存；"
+            "人名、菜单项、问候语、日常短语等短文本（≤4 词且 ≤32 字符）译一次后由后台线程保存到当前缓存档案"
+            "（profiles/<档案名>.json）；较长句子需要同一运行内重复出现至少 2 次才写入，避免只出现一次的台词被缓存；"
             "再次出现时直接命中缓存，不再请求翻译 API / LLM；缓存按通道/模型隔离，避免弱模型错译污染强模型；"
-            "长句中出现已缓存术语时会作为术语参考交给 AI 保持译名一致。发现错译可点下方「查看/编辑」修改或清空缓存。"
+            "句子中出现已缓存术语时会作为术语参考交给 AI 保持译名一致。发现错译可点下方「查看/编辑」修改或清空缓存。"
         )
         self._cache_form.addRow("常用句缓存", self.term_cache_check)
+
+        profile_row = QWidget()
+        profile_layout = QHBoxLayout(profile_row)
+        profile_layout.setContentsMargins(0, 0, 0, 0)
+        profile_layout.setSpacing(6)
+        self.profile_combo = QComboBox()
+        self.profile_combo.setToolTip(
+            "每款游戏一个独立缓存档案（profiles/<档案名>.json）：术语/人名/常用句互不干扰，可单独备份或删除。"
+            "启动字幕前在这里选择对应游戏的档案；新建后会自动切换到新档案。"
+        )
+        self.new_profile_btn = QPushButton("新建")
+        self.new_profile_btn.setFixedWidth(56)
+        self.new_profile_btn.setToolTip("为一款新游戏新建空缓存档案并切换过去。")
+        self.rename_profile_btn = QPushButton("重命名")
+        self.rename_profile_btn.setFixedWidth(68)
+        self.rename_profile_btn.setToolTip("重命名当前缓存档案（默认档案不能重命名）。")
+        self.delete_profile_btn = QPushButton("删除")
+        self.delete_profile_btn.setFixedWidth(56)
+        self.delete_profile_btn.setToolTip("删除当前缓存档案（默认档案不能删除）。")
+        profile_layout.addWidget(self.profile_combo, 1)
+        profile_layout.addWidget(self.new_profile_btn)
+        profile_layout.addWidget(self.rename_profile_btn)
+        profile_layout.addWidget(self.delete_profile_btn)
+        self._cache_form.addRow("缓存档案", profile_row)
 
         cache_status_row = QWidget()
         cache_status_layout = QHBoxLayout(cache_status_row)
@@ -630,7 +676,8 @@ class MainWindow(QMainWindow):
         )
         self._context_turns_row = self.context_turns_slider.parentWidget()
         cache_hint = QLabel(
-            "短词/人名/问候语/日常短语首次出现即缓存；较长句子需在同一运行内重复出现 2 次才写入，避免一次性台词被缓存。"
+            "每个游戏一个缓存档案（profiles/<档案名>.json），切换后立即加载对应档案；"
+            "短词/人名/问候语/日常短语首次出现即缓存，较长句子需在同一运行内重复出现 2 次才写入，避免一次性台词被缓存。"
             "缓存由后台线程异步写入，按通道/模型隔离；超出上限按 LRU 淘汰未锁定条目，"
             "在「查看/编辑」里勾选「锁定」的条目不会被自动清理；「清空缓存」只清未锁定条目。"
             "上下文仅对 AI 通道生效（混合通道中走 AI 的句子生效），关闭后每次只翻译当前句。"
@@ -769,6 +816,10 @@ class MainWindow(QMainWindow):
         self.context_check.toggled.connect(self._on_context_toggled)
         self.clear_term_cache_btn.clicked.connect(self._clear_term_cache)
         self.view_term_cache_btn.clicked.connect(self._open_term_cache_dialog)
+        self.profile_combo.currentIndexChanged.connect(self._on_profile_changed)
+        self.new_profile_btn.clicked.connect(self._new_profile)
+        self.rename_profile_btn.clicked.connect(self._rename_profile)
+        self.delete_profile_btn.clicked.connect(self._delete_profile)
         self.term_cache_max_slider.valueChanged.connect(self._on_term_cache_limit_changed)
         self.mode_combo.currentIndexChanged.connect(self._on_style_changed)
         self.scan_combo.currentIndexChanged.connect(self._on_style_changed)
@@ -830,6 +881,7 @@ class MainWindow(QMainWindow):
         self.hybrid_threshold_slider.setValue(int(cfg.hybrid_threshold))
         self.term_cache_check.setChecked(bool(cfg.term_cache_enabled))
         self.term_cache_max_slider.setValue(int(cfg.term_cache_max_entries))
+        self._refresh_profile_combo(select=cfg.cache_profile)
         self.context_check.setChecked(bool(cfg.context_enabled))
         self.context_turns_slider.setValue(int(cfg.context_turns))
         if str(cfg.api_provider or "tencent") == "baidu":
@@ -973,9 +1025,12 @@ class MainWindow(QMainWindow):
                 f"{self.term_cache_label.text()} · 旧格式 {legacy} 条（不生效）"
             )
         self.clear_term_cache_btn.setEnabled(
-            count - pinned > 0 and self.term_cache_check.isChecked()
+            not self._running and count - pinned > 0 and self.term_cache_check.isChecked()
         )
         self.view_term_cache_btn.setEnabled(True)
+        editable = not self._running and self._cache_profile != DEFAULT_PROFILE
+        self.rename_profile_btn.setEnabled(editable)
+        self.delete_profile_btn.setEnabled(editable)
 
     def _on_term_cache_toggled(self, *_args) -> None:
         self._sync_term_cache_fields()
@@ -1026,6 +1081,134 @@ class MainWindow(QMainWindow):
         dialog.exec()
         self._sync_term_cache_fields()
 
+    # ------------------------------------------------------------------ 缓存档案（每款游戏一个）
+    @staticmethod
+    def _normalize_profile(name: str) -> str:
+        return sanitize_profile_name(name) or DEFAULT_PROFILE
+
+    def _refresh_profile_combo(self, select: str | None = None) -> None:
+        names = list_profiles()
+        target = self._normalize_profile(
+            select if select is not None else self.config.cache_profile
+        )
+        if target not in names:
+            target = DEFAULT_PROFILE
+        self.profile_combo.blockSignals(True)
+        self.profile_combo.clear()
+        for name in names:
+            label = "默认档案（default）" if name == DEFAULT_PROFILE else name
+            self.profile_combo.addItem(label, name)
+        index = self.profile_combo.findData(target)
+        self.profile_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.profile_combo.blockSignals(False)
+        self._cache_profile = target
+        self.profile_combo.setToolTip(
+            f"当前档案文件：{profile_path(target)}。\n"
+            "每款游戏一个独立缓存档案（profiles/<档案名>.json），术语/人名/常用句互不干扰；"
+            "启动字幕前选择对应游戏的档案，新建后会自动切换到新档案。"
+        )
+        self.rename_profile_btn.setEnabled(target != DEFAULT_PROFILE)
+        self.delete_profile_btn.setEnabled(target != DEFAULT_PROFILE)
+
+    def _switch_profile(self, name: str, *, save: bool = True) -> None:
+        safe = self._normalize_profile(name)
+        target = profile_path(safe)
+        if not target.exists():
+            safe = DEFAULT_PROFILE
+            target = profile_path(safe)
+        if self.term_cache.path != target:
+            self.term_cache.switch_path(target)
+            self.cache.clear()
+        if self.config.cache_profile != safe:
+            self.config.cache_profile = safe
+            if save:
+                self.config.save()
+        self._cache_profile = safe
+        self.profile_combo.setToolTip(
+            f"当前档案文件：{target}。\n"
+            "每款游戏一个独立缓存档案（profiles/<档案名>.json），术语/人名/常用句互不干扰；"
+            "新建后会自动切换到新档案。"
+        )
+        self.rename_profile_btn.setEnabled(safe != DEFAULT_PROFILE)
+        self.delete_profile_btn.setEnabled(safe != DEFAULT_PROFILE)
+        self._sync_term_cache_fields()
+
+    def _on_profile_changed(self, *_args) -> None:
+        if getattr(self, "_loading", False):
+            return
+        name = str(self.profile_combo.currentData() or DEFAULT_PROFILE)
+        self._switch_profile(name)
+        self._update_detail(f"已切换到缓存档案「{self._cache_profile}」，整句缓存已清空，修改立即生效。")
+
+    def _suggest_profile_name(self) -> str:
+        title = str(self.window_combo.currentText() or "").strip() if hasattr(self, "window_combo") else ""
+        if not title or title.startswith("请选择"):
+            return ""
+        title = re.sub(r"\s*\[\d+×\d+\]\s*$", "", title)
+        if " - " in title:
+            head = title.split(" - ", 1)[0].strip()
+            if head:
+                title = head
+        return sanitize_profile_name(title)[:24].strip()
+
+    def _new_profile(self) -> None:
+        suggestion = self._suggest_profile_name()
+        name, ok = QInputDialog.getText(
+            self,
+            "新建缓存档案",
+            "为这款游戏起一个档案名（独立保存常用句/术语缓存）：",
+            text=suggestion,
+        )
+        if not ok:
+            return
+        try:
+            created = create_profile(name)
+        except (ValueError, FileExistsError, OSError) as exc:
+            QMessageBox.warning(self, "新建缓存档案", str(exc))
+            return
+        self._refresh_profile_combo(select=created)
+        self._switch_profile(created)
+        self._update_detail(f"已新建并切换到缓存档案「{created}」（profiles/{created}.json）。")
+
+    def _rename_profile(self) -> None:
+        current = self._cache_profile
+        if current == DEFAULT_PROFILE:
+            QMessageBox.information(
+                self, "重命名缓存档案", "默认档案不能重命名；可以点「新建」为这款游戏建一个独立档案。"
+            )
+            return
+        name, ok = QInputDialog.getText(self, "重命名缓存档案", "新的档案名：", text=current)
+        if not ok:
+            return
+        try:
+            renamed = rename_profile(current, name)
+        except (ValueError, FileExistsError, FileNotFoundError, OSError) as exc:
+            QMessageBox.warning(self, "重命名缓存档案", str(exc))
+            return
+        self._refresh_profile_combo(select=renamed)
+        self._switch_profile(renamed)
+        self._update_detail(f"已将缓存档案重命名为「{renamed}」。")
+
+    def _delete_profile(self) -> None:
+        current = self._cache_profile
+        if current == DEFAULT_PROFILE:
+            QMessageBox.information(self, "删除缓存档案", "默认档案不能删除。")
+            return
+        if QMessageBox.question(
+            self,
+            "删除缓存档案",
+            f"确定删除缓存档案「{current}」吗？\n该档案里的常用句/术语缓存会一并删除，且无法恢复。",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            delete_profile(current)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "删除缓存档案", str(exc))
+            return
+        self._refresh_profile_combo(select=DEFAULT_PROFILE)
+        self._switch_profile(DEFAULT_PROFILE)
+        self._update_detail(f"已删除缓存档案「{current}」，当前使用默认档案。")
+
     def _on_channel_changed(self, *_args) -> None:
         self._sync_channel_fields()
         self._on_style_changed()
@@ -1063,6 +1246,9 @@ class MainWindow(QMainWindow):
         cfg.hybrid_short_route = str(self.hybrid_route_combo.currentData() or "api")
         cfg.term_cache_enabled = bool(self.term_cache_check.isChecked())
         cfg.term_cache_max_entries = int(self.term_cache_max_slider.value())
+        cfg.cache_profile = str(
+            self.profile_combo.currentData() or getattr(self, "_cache_profile", DEFAULT_PROFILE) or DEFAULT_PROFILE
+        )
         cfg.context_enabled = bool(self.context_check.isChecked())
         cfg.context_turns = int(self.context_turns_slider.value())
         engine = str(self.engine_combo.currentData() or "ollama")
@@ -1206,6 +1392,10 @@ class MainWindow(QMainWindow):
             self.term_cache_check,
             self.term_cache_max_slider,
             self.clear_term_cache_btn,
+            self.profile_combo,
+            self.new_profile_btn,
+            self.rename_profile_btn,
+            self.delete_profile_btn,
             self.context_check,
             self.context_turns_slider,
             self.engine_combo,

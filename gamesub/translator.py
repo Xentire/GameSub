@@ -13,7 +13,8 @@ from pathlib import Path
 
 import requests
 
-from .config import AppConfig, term_cache_path
+from .config import AppConfig
+from .profiles import DEFAULT_PROFILE, ensure_profile_store, profile_path, sanitize_profile_name
 from .providers import (
     api_base_url,
     api_provider_preset,
@@ -328,14 +329,17 @@ class TermCache:
     """持久化的术语/人名/常用短句小缓存（同一通道/模型跨重启复用）。
 
     缓存写入在后台线程完成：翻译结果会先返回并显示到页面，随后后台线程把
-    短文本/常用句写入内存缓存与 term_cache.json，不阻塞翻译与渲染；
+    短文本/常用句写入内存缓存与当前缓存档案，不阻塞翻译与渲染；
     完全相同的文本再次出现时直接命中缓存，不再请求翻译 API / LLM。
-    缓存按语言对 + 翻译通道/模型隔离，避免弱模型的错译污染更强模型。
-    文件保存在项目目录 term_cache.json（已加入 .gitignore）。
+    缓存按语言对 + 翻译通道/模型隔离，避免弱模型的错译污染更强模型；
+    并按游戏分档案保存在 profiles/<档案名>.json（一个游戏一个文件，可随时切换）。
     """
 
     def __init__(self, path: Path | None = None, max_size: int = 300) -> None:
-        self.path = Path(path) if path is not None else term_cache_path()
+        if path is None:
+            ensure_profile_store()
+            path = profile_path(DEFAULT_PROFILE)
+        self.path = Path(path)
         self._max_size = min(2000, max(20, int(max_size or 300)))
         self._lock = threading.Lock()
         self._io_lock = threading.Lock()
@@ -405,7 +409,7 @@ class TermCache:
         self._replace_from_entries(self._read_entries())
 
     def reload_if_changed(self) -> bool:
-        """检测 term_cache.json 是否被外部修改（手动编辑/其他进程），有变化则重新加载。
+        """检测当前缓存档案文件是否被外部修改（手动编辑/其他进程），有变化则重新加载。
 
         返回是否发生重载；调用方应同时清空内存整句 LRU，让新译文立即生效。
         """
@@ -423,6 +427,25 @@ class TermCache:
             self._seen.clear()
         self._mtime = mtime_after
         return True
+
+    def switch_path(self, path: Path) -> None:
+        """切换到另一个缓存档案文件（每个游戏一个档案）。
+
+        先把当前档案的后台写入落盘并等待队列清空，再清空内存数据并加载新档案；
+        切换到新路径后所有条目互不影响。
+        """
+        new_path = Path(path)
+        if new_path == self.path:
+            self.reload_if_changed()
+            return
+        self.flush(2.0)
+        with self._io_lock:
+            self.path = new_path
+            loaded = self._read_entries()
+            with self._lock:
+                self._replace_from_entries(loaded)
+                self._seen.clear()
+            self._mtime = self._file_mtime(self.path)
 
     def _evict_locked(self) -> bool:
         """按 LRU 淘汰未锁定条目，使未锁定条目数不超过上限；锁定条目永不自动清理。"""
@@ -1506,7 +1529,12 @@ class TranslationService:
         self.cache = cache or TranslationCache()
         self.term_cache = term_cache
         if self.term_cache is None and getattr(config, "term_cache_enabled", True):
-            self.term_cache = TermCache(max_size=getattr(config, "term_cache_max_entries", 300))
+            ensure_profile_store()
+            profile = sanitize_profile_name(getattr(config, "cache_profile", "") or "") or DEFAULT_PROFILE
+            self.term_cache = TermCache(
+                path=profile_path(profile),
+                max_size=getattr(config, "term_cache_max_entries", 300),
+            )
         self._attach_glossary()
 
     @property

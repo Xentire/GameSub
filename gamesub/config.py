@@ -50,6 +50,7 @@ class AppConfig:
     hybrid_threshold: int = 24
     hybrid_short_route: str = "api"  # api=短句走翻译 API；ai=短句走 AI
     # 缓存与上下文
+    cache_profile: str = "default"  # 缓存档案名（每款游戏一个 profiles/<档案名>.json，独立保存术语/常用句）
     term_cache_enabled: bool = True  # 术语/人名小缓存：常用短词译一次后持久化复用
     term_cache_max_entries: int = 300  # 术语缓存最多保留多少条（LRU 淘汰）
     context_enabled: bool = False  # 仅 AI 通道：把最近几句对话作为上下文交给模型
@@ -142,6 +143,7 @@ class AppConfig:
         self.api_qps = min(50.0, max(0.5, float(self.api_qps)))
         self.hybrid_threshold = min(200, max(4, int(self.hybrid_threshold)))
         self.term_cache_max_entries = min(2000, max(20, int(self.term_cache_max_entries)))
+        self.cache_profile = str(self.cache_profile or "default").strip() or "default"
         self.context_turns = min(8, max(1, int(self.context_turns)))
         if self.channel_mode not in {"ai", "api", "hybrid"}:
             self.channel_mode = "ai"
