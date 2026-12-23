@@ -291,11 +291,12 @@ def _looks_like_glossary_term(src: str) -> bool:
 
 
 class TermCache:
-    """持久化的术语/人名/常用短句小缓存（跨通道、跨重启复用）。
+    """持久化的术语/人名/常用短句小缓存（同一通道/模型跨重启复用）。
 
     缓存写入在后台线程完成：翻译结果会先返回并显示到页面，随后后台线程把
     短文本/常用句写入内存缓存与 term_cache.json，不阻塞翻译与渲染；
     完全相同的文本再次出现时直接命中缓存，不再请求翻译 API / LLM。
+    缓存按语言对 + 翻译通道/模型隔离，避免弱模型的错译污染更强模型。
     文件保存在项目目录 term_cache.json（已加入 .gitignore）。
     """
 
@@ -1299,9 +1300,19 @@ class TranslationService:
         )
 
     @property
+    def _translator_scope(self) -> str:
+        """当前翻译通道/引擎/模型的身份，用于隔离持久化缓存。"""
+        engine = str(self.config.engine or "ollama")
+        base = self.config.ollama_url if engine == "ollama" else self.config.openai_base_url
+        channel = str(getattr(self.config, "channel_mode", "ai") or "ai")
+        api_provider = str(getattr(self.config, "api_provider", "tencent") or "tencent")
+        model = str(self.config.model or "")
+        return f"{channel}|{engine}|{base}|{model}|{api_provider}"
+
+    @property
     def term_prefix(self) -> str:
-        """术语缓存按语言对隔离，不区分通道/服务商，便于跨通道复用同一人名译法。"""
-        return f"{self.config.source_language}|{self.config.target_language}"
+        """常用句/术语缓存按语言对 + 通道/模型隔离，避免弱模型错译污染强模型。"""
+        return f"{self.config.source_language}|{self.config.target_language}|{self._translator_scope}"
 
     def _term_cache_active(self) -> bool:
         return self.term_cache is not None and bool(getattr(self.config, "term_cache_enabled", True))

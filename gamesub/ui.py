@@ -276,13 +276,13 @@ class MainWindow(QMainWindow):
         self._cache_form.setHorizontalSpacing(10)
         self._cache_form.setVerticalSpacing(8)
 
-        self.term_cache_check = QCheckBox("启用术语/人名小缓存（短词译一次后跨通道、跨重启复用）")
+        self.term_cache_check = QCheckBox("启用常用短句/术语小缓存（后台异步写入，同模型重启后复用）")
         self.term_cache_check.setToolTip(
-            "人名、菜单项、按钮、短指令等短文本译一次后保存到 term_cache.json；"
-            "再次出现时直接命中缓存，不再请求翻译 API / LLM；长句中出现已缓存术语时，"
-            "会作为术语参考交给 AI 保持译名一致。"
+            "人名、菜单项、按钮、问候语、常用短句等稳定文本译一次后由后台线程保存到 term_cache.json；"
+            "再次出现时直接命中缓存，不再请求翻译 API / LLM；缓存按通道/模型隔离，避免弱模型错译污染强模型；"
+            "长句中出现已缓存术语时会作为术语参考交给 AI 保持译名一致。发现错译可点下方按钮清空缓存。"
         )
-        self._cache_form.addRow("术语缓存", self.term_cache_check)
+        self._cache_form.addRow("常用句缓存", self.term_cache_check)
 
         cache_status_row = QWidget()
         cache_status_layout = QHBoxLayout(cache_status_row)
@@ -307,7 +307,8 @@ class MainWindow(QMainWindow):
         )
         self._context_turns_row = self.context_turns_slider.parentWidget()
         cache_hint = QLabel(
-            "术语缓存适合人名、菜单项、按钮等短文本；长句中的已缓存术语会作为译名参考交给 AI。"
+            "常用句缓存由后台线程异步写入，不影响当前译文显示；按通道/模型隔离，"
+            "发现小模型错译被缓存时点「清空常用句缓存」重新学习。"
             "上下文仅对 AI 通道生效（混合通道中走 AI 的句子生效），关闭后每次只翻译当前句。"
         )
         cache_hint.setObjectName("subtitleLabel")

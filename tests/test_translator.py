@@ -935,7 +935,7 @@ class TermCacheTests(unittest.TestCase):
 
 
 class ServiceTermCacheTests(unittest.TestCase):
-    def test_term_cache_hit_skips_translator_across_channels_and_restart(self):
+    def test_term_cache_hit_skips_translator_after_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "term_cache.json"
             term_cache = TermCache(path=path)
@@ -950,23 +950,59 @@ class ServiceTermCacheTests(unittest.TestCase):
             self.assertEqual(len(session.calls), 1)
             # 译文先返回，后台线程异步写入缓存；等待后台落盘后再验证
             self.assertTrue(term_cache.flush(2.0))
-            self.assertEqual(term_cache.get("en|zh-CN", "Nobunaga"), "信长")
+            self.assertEqual(term_cache.get(service.term_prefix, "Nobunaga"), "信长")
 
-            # 新缓存对象（模拟重启）+ 不同通道：术语缓存按语言对复用，不调用翻译器
+            # 新缓存对象（模拟重启，同一模型/通道）：直接命中缓存，不调用翻译器
             reloaded = TermCache(path=path)
-            api_service = TranslationService(
-                config(channel_mode="api", api_provider="tencent"),
-                cache=TranslationCache(),
-                term_cache=reloaded,
-            )
-            fake = _RecordingTranslator("api", result="不应该调用")
-            api_service.translator = fake
-            second, cached_second, _ = api_service.translate("NOBUNAGA")
+            restarted = TranslationService(config(), cache=TranslationCache(), term_cache=reloaded)
+            fake = _RecordingTranslator("restarted", result="不应该调用")
+            restarted.translator = fake
+            restarted._attach_glossary()
+            second, cached_second, _ = restarted.translate("NOBUNAGA")
             self.assertEqual(second, "信长")
             self.assertTrue(cached_second)
             self.assertEqual(fake.calls, [])
             term_cache.close()
             reloaded.close()
+
+    def test_term_cache_isolated_between_models_and_channels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "term_cache.json"
+            term_cache = TermCache(path=path)
+            service = TranslationService(
+                config(model="qwen2.5:1.5b"), cache=TranslationCache(), term_cache=term_cache
+            )
+            service.translator = _RecordingTranslator("weak", result="错误译文")
+            service._attach_glossary()
+            service.translate("Nobunaga")
+            self.assertTrue(term_cache.flush(2.0))
+
+            # 切换到更强的模型：不能复用弱模型缓存的错误译文，应重新翻译
+            stronger = TranslationService(
+                config(model="qwen2.5:3b"), cache=TranslationCache(), term_cache=term_cache
+            )
+            fake = _RecordingTranslator("strong", result="信长")
+            stronger.translator = fake
+            stronger._attach_glossary()
+            result, cached, _ = stronger.translate("Nobunaga")
+            self.assertEqual(result, "信长")
+            self.assertFalse(cached)
+            self.assertEqual(fake.calls, ["Nobunaga"])
+
+            # 切换到机器翻译 API 通道同样隔离
+            api_service = TranslationService(
+                config(channel_mode="api", api_provider="tencent"),
+                cache=TranslationCache(),
+                term_cache=term_cache,
+            )
+            fake_api = _RecordingTranslator("api", result="信长API")
+            api_service.translator = fake_api
+            api_service._attach_glossary()
+            api_result, api_cached, _ = api_service.translate("Nobunaga")
+            self.assertEqual(api_result, "信长API")
+            self.assertFalse(api_cached)
+            self.assertEqual(fake_api.calls, ["Nobunaga"])
+            term_cache.close()
 
     def test_common_phrase_cached_in_background_and_hit_next_time(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -984,12 +1020,12 @@ class ServiceTermCacheTests(unittest.TestCase):
             self.assertFalse(cached_first)
             self.assertEqual(fake.calls, ["Good morning!"])
             self.assertTrue(term_cache.flush(2.0))
-            self.assertEqual(term_cache.get("en|zh-CN", "good morning!"), "早上好！")
+            self.assertEqual(term_cache.get(service.term_prefix, "good morning!"), "早上好！")
 
             # 第二次（模拟重启后同句再次出现）：直接命中常用句缓存，不再调用翻译器
             reloaded = TermCache(path=path)
             service2 = TranslationService(
-                config(channel_mode="api", api_provider="tencent"),
+                config(),
                 cache=TranslationCache(),
                 term_cache=reloaded,
             )
@@ -1015,15 +1051,14 @@ class ServiceTermCacheTests(unittest.TestCase):
             service.translate("Frame 42")
             service.translate(" ".join(["word"] * 13))
             self.assertTrue(term_cache.flush(2.0))
-            self.assertIsNone(term_cache.get("en|zh-CN", "Frame 42"))
-            self.assertIsNone(term_cache.get("en|zh-CN", " ".join(["word"] * 13)))
+            self.assertIsNone(term_cache.get(service.term_prefix, "Frame 42"))
+            self.assertIsNone(term_cache.get(service.term_prefix, " ".join(["word"] * 13)))
             self.assertEqual(len(term_cache), 0)
             term_cache.close()
 
     def test_glossary_hint_injected_for_long_sentence_with_cached_term(self):
         with tempfile.TemporaryDirectory() as tmp:
             term_cache = TermCache(path=Path(tmp) / "term_cache.json")
-            term_cache.put("en|zh-CN", "Nobunaga", "信长")
             session = FakeSession(
                 [FakeResponse(200, {"message": {"content": "信长带着大军来了！"}})]
             )
@@ -1031,25 +1066,26 @@ class ServiceTermCacheTests(unittest.TestCase):
             service = TranslationService(config(), cache=TranslationCache(), term_cache=term_cache)
             service.translator = translator
             service._attach_glossary()
+            term_cache.put(service.term_prefix, "Nobunaga", "信长")
             result, cached, _ = service.translate("Nobunaga is coming with a huge army!")
             self.assertEqual(result, "信长带着大军来了！")
             self.assertFalse(cached)
             system_prompt = session.calls[0][2]["json"]["messages"][0]["content"]
             self.assertIn("Nobunaga → 信长", system_prompt)
             self.assertIsNone(
-                term_cache.get("en|zh-CN", "Nobunaga is coming with a huge army!")
+                term_cache.get(service.term_prefix, "Nobunaga is coming with a huge army!")
             )
             term_cache.close()
 
     def test_term_cache_can_be_disabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             term_cache = TermCache(path=Path(tmp) / "term_cache.json")
-            term_cache.put("en|zh-CN", "Nobunaga", "信长")
             service = TranslationService(
                 config(term_cache_enabled=False),
                 cache=TranslationCache(),
                 term_cache=term_cache,
             )
+            term_cache.put(service.term_prefix, "Nobunaga", "信长")
             fake = _RecordingTranslator("x", result="新的译文")
             service.translator = fake
             result, cached, _ = service.translate("Nobunaga")
@@ -1163,7 +1199,6 @@ class ContextTranslationTests(unittest.TestCase):
     def test_term_cache_hit_updates_context_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             term_cache = TermCache(path=Path(tmp) / "term_cache.json")
-            term_cache.put("en|zh-CN", "Nobunaga", "信长")
             session = FakeSession([FakeResponse(200, {"message": {"content": "他来了"}})])
             translator = OllamaTranslator(config(context_enabled=True), session=session)
             service = TranslationService(
@@ -1173,6 +1208,7 @@ class ContextTranslationTests(unittest.TestCase):
             )
             service.translator = translator
             service._attach_glossary()
+            term_cache.put(service.term_prefix, "Nobunaga", "信长")
             result, cached, _ = service.translate("Nobunaga")
             self.assertEqual(result, "信长")
             self.assertTrue(cached)
