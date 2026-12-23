@@ -634,7 +634,7 @@ class MainWindow(QMainWindow):
 
     def _sync_term_cache_fields(self) -> None:
         count = len(self.term_cache)
-        self.term_cache_label.setText(f"已缓存 {count} 条术语/短词")
+        self.term_cache_label.setText(f"已缓存 {count} 条常用句/术语")
         self.clear_term_cache_btn.setEnabled(count > 0 and self.term_cache_check.isChecked())
 
     def _on_term_cache_toggled(self, *_args) -> None:
@@ -982,7 +982,7 @@ class MainWindow(QMainWindow):
             f"OCR {float(payload.get('ocr_ms') or 0):.0f} ms · 翻译 {float(payload.get('trans_ms') or 0):.0f} ms"
             f"{'（缓存命中）' if payload.get('cached') else ''} · {channel_text}"
         )
-        self.term_cache_label.setText(f"已缓存 {len(self.term_cache)} 条术语/短词")
+        self.term_cache_label.setText(f"已缓存 {len(self.term_cache)} 条常用句/术语")
 
     def _on_subtitle_cleared(self) -> None:
         self._last_translation = ""
@@ -1073,5 +1073,6 @@ class MainWindow(QMainWindow):
         if self._hotkey_registered:
             windows.unregister_hotkey(self._hotkey_id)
         self._save_from_ui()
+        self.term_cache.close()
         self.overlay.close()
         super().closeEvent(event)

@@ -881,10 +881,24 @@ class TermCacheTests(unittest.TestCase):
     def test_term_like_filter(self):
         self.assertTrue(_is_term_like("Nobunaga"))
         self.assertTrue(_is_term_like("Start Game"))
-        self.assertFalse(_is_term_like("The gate is sealed. Find another way around."))
-        self.assertFalse(_is_term_like("Line one\nLine two"))
+        self.assertTrue(_is_term_like("Good morning!"))
+        self.assertTrue(_is_term_like("How are you doing today?"))
+        self.assertTrue(_is_term_like("Hold the line! Reinforcements are on the way."))
         self.assertFalse(_is_term_like("Score 1200"))
         self.assertFalse(_is_term_like("Frame 12"))
+        self.assertFalse(_is_term_like("word " * 13))
+        self.assertFalse(_is_term_like("A" * 81))
+
+    def test_put_async_persists_in_background(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "term_cache.json"
+            cache = TermCache(path=path)
+            cache.put_async("en|zh-CN", "Good morning!", "早上好！")
+            self.assertTrue(cache.flush(2.0))
+            self.assertEqual(cache.get("en|zh-CN", "good morning"), "早上好！")
+            reloaded = TermCache(path=path)
+            self.assertEqual(reloaded.get("en|zh-CN", "Good morning!"), "早上好！")
+            cache.close()
 
     def test_put_get_persist_and_clear(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -934,6 +948,8 @@ class ServiceTermCacheTests(unittest.TestCase):
             self.assertEqual(first, "信长")
             self.assertFalse(cached_first)
             self.assertEqual(len(session.calls), 1)
+            # 译文先返回，后台线程异步写入缓存；等待后台落盘后再验证
+            self.assertTrue(term_cache.flush(2.0))
             self.assertEqual(term_cache.get("en|zh-CN", "Nobunaga"), "信长")
 
             # 新缓存对象（模拟重启）+ 不同通道：术语缓存按语言对复用，不调用翻译器
@@ -949,6 +965,60 @@ class ServiceTermCacheTests(unittest.TestCase):
             self.assertEqual(second, "信长")
             self.assertTrue(cached_second)
             self.assertEqual(fake.calls, [])
+            term_cache.close()
+            reloaded.close()
+
+    def test_common_phrase_cached_in_background_and_hit_next_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "term_cache.json"
+            term_cache = TermCache(path=path)
+            fake = _RecordingTranslator("first", result="早上好！")
+            service = TranslationService(
+                config(), cache=TranslationCache(), term_cache=term_cache
+            )
+            service.translator = fake
+            service._attach_glossary()
+            # 第一次：译文立即返回，后台线程异步写缓存
+            first, cached_first, _ = service.translate("Good morning!")
+            self.assertEqual(first, "早上好！")
+            self.assertFalse(cached_first)
+            self.assertEqual(fake.calls, ["Good morning!"])
+            self.assertTrue(term_cache.flush(2.0))
+            self.assertEqual(term_cache.get("en|zh-CN", "good morning!"), "早上好！")
+
+            # 第二次（模拟重启后同句再次出现）：直接命中常用句缓存，不再调用翻译器
+            reloaded = TermCache(path=path)
+            service2 = TranslationService(
+                config(channel_mode="api", api_provider="tencent"),
+                cache=TranslationCache(),
+                term_cache=reloaded,
+            )
+            fake2 = _RecordingTranslator("second", result="不应该调用")
+            service2.translator = fake2
+            service2._attach_glossary()
+            second, cached_second, _ = service2.translate("Good morning!")
+            self.assertEqual(second, "早上好！")
+            self.assertTrue(cached_second)
+            self.assertEqual(fake2.calls, [])
+            term_cache.close()
+            reloaded.close()
+
+    def test_dynamic_and_long_text_not_written_to_term_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            term_cache = TermCache(path=Path(tmp) / "term_cache.json")
+            fake = _RecordingTranslator("x", result="译文")
+            service = TranslationService(
+                config(), cache=TranslationCache(), term_cache=term_cache
+            )
+            service.translator = fake
+            service._attach_glossary()
+            service.translate("Frame 42")
+            service.translate(" ".join(["word"] * 13))
+            self.assertTrue(term_cache.flush(2.0))
+            self.assertIsNone(term_cache.get("en|zh-CN", "Frame 42"))
+            self.assertIsNone(term_cache.get("en|zh-CN", " ".join(["word"] * 13)))
+            self.assertEqual(len(term_cache), 0)
+            term_cache.close()
 
     def test_glossary_hint_injected_for_long_sentence_with_cached_term(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -969,6 +1039,7 @@ class ServiceTermCacheTests(unittest.TestCase):
             self.assertIsNone(
                 term_cache.get("en|zh-CN", "Nobunaga is coming with a huge army!")
             )
+            term_cache.close()
 
     def test_term_cache_can_be_disabled(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1107,6 +1178,7 @@ class ContextTranslationTests(unittest.TestCase):
             self.assertTrue(cached)
             service.translate("He is coming")
             messages = session.calls[0][2]["json"]["messages"]
+            term_cache.close()
         self.assertEqual(messages[1]["content"], "Nobunaga")
         self.assertEqual(messages[2]["content"], "信长")
 

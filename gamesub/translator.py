@@ -8,7 +8,7 @@ import os
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 
 import requests
@@ -222,13 +222,16 @@ _CONTEXT_SYSTEM_HINT = (
 
 
 def _is_term_like(text: str) -> bool:
-    """判断文本是否适合进入术语/人名小缓存：人名、菜单项、短指令等稳定短文本。"""
-    raw = str(text or "").strip()
-    if not raw or "\n" in raw or len(raw) > 32:
+    """判断文本是否适合进入持久化小缓存：人名、菜单项、问候语、常用短句等稳定文本。
+
+    限制长度与词数，避免把整段长对话或动态数字（帧数/分数/计时）写进小缓存。
+    """
+    raw = " ".join(str(text or "").split())
+    if not raw or len(raw) > 80:
         return False
     if any(ch.isdigit() for ch in raw):
         return False
-    return len(raw.split()) <= 4
+    return len(raw.split()) <= 12
 
 
 def _term_glossary_hint(provider, text: str) -> str:
@@ -267,6 +270,8 @@ _GLOSSARY_STOPWORDS = frozenset(
         "quests", "map", "chapter", "episode", "prologue", "epilogue", "tutorial",
         "difficulty", "normal", "easy", "hard", "story", "battle", "fight", "attack",
         "defend", "wait", "move", "talk", "shop", "gold", "none", "on", "off",
+        "hello", "hi", "hey", "thanks", "thank", "please", "sorry", "goodbye", "bye",
+        "morning", "afternoon", "evening", "night", "welcome", "farewell", "greetings",
     }
 )
 
@@ -286,18 +291,26 @@ def _looks_like_glossary_term(src: str) -> bool:
 
 
 class TermCache:
-    """持久化的术语/人名小缓存（跨通道、跨重启复用）。
+    """持久化的术语/人名/常用短句小缓存（跨通道、跨重启复用）。
 
-    只保存短文本（人名、菜单项、按钮、短指令等）的译文；完全相同的短文本
-    再次出现时直接命中，不再请求翻译 API / LLM。文件保存在项目目录
-    term_cache.json（已加入 .gitignore）。
+    缓存写入在后台线程完成：翻译结果会先返回并显示到页面，随后后台线程把
+    短文本/常用句写入内存缓存与 term_cache.json，不阻塞翻译与渲染；
+    完全相同的文本再次出现时直接命中缓存，不再请求翻译 API / LLM。
+    文件保存在项目目录 term_cache.json（已加入 .gitignore）。
     """
 
     def __init__(self, path: Path | None = None, max_size: int = 300) -> None:
         self.path = Path(path) if path is not None else term_cache_path()
         self._max_size = max(20, int(max_size or 300))
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._data: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+        self._queue: deque[tuple[str, str, str]] = deque()
+        self._queue_cond = threading.Condition()
+        self._idle_event = threading.Event()
+        self._idle_event.set()
+        self._worker: threading.Thread | None = None
+        self._closed = False
         self._load()
 
     def _load(self) -> None:
@@ -328,16 +341,22 @@ class TermCache:
         for key, value in loaded[-self._max_size :]:
             self._data[key] = value
 
-    def _save_locked(self) -> None:
+    def _build_payload_locked(self) -> dict[str, dict[str, dict[str, str]]]:
         payload: dict[str, dict[str, dict[str, str]]] = {}
         for (prefix, key), (src, dst) in self._data.items():
             payload.setdefault(prefix, {})[key] = {"source": src, "translation": dst}
+        return payload
+
+    def _write_payload(self, payload: dict[str, dict[str, dict[str, str]]]) -> None:
         tmp = self.path.with_name(self.path.name + ".tmp")
-        try:
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, self.path)
-        except OSError:
-            _logger.warning("术语缓存写入失败：%s", self.path, exc_info=True)
+        with self._io_lock:
+            try:
+                tmp.write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+                os.replace(tmp, self.path)
+            except OSError:
+                _logger.warning("术语缓存写入失败：%s", self.path, exc_info=True)
 
     def _key(self, prefix: str, text: str) -> tuple[str, str]:
         return prefix, normalize_text(text)
@@ -363,7 +382,77 @@ class TermCache:
             self._data.move_to_end(key)
             while len(self._data) > self._max_size:
                 self._data.popitem(last=False)
-            self._save_locked()
+            payload = self._build_payload_locked()
+        self._write_payload(payload)
+
+    def put_async(self, prefix: str, text: str, translation: str) -> None:
+        """非阻塞入队：由后台线程写入内存缓存和磁盘，不拖慢当前帧显示。"""
+        source = " ".join(str(text or "").split())
+        target = str(translation or "").strip()
+        if not source or not target:
+            return
+        if not self._key(prefix, source)[1]:
+            return
+        self._ensure_worker()
+        with self._queue_cond:
+            if self._closed:
+                return
+            if len(self._queue) >= 512:
+                self._queue.popleft()
+            self._queue.append((prefix, source, target))
+            self._idle_event.clear()
+            self._queue_cond.notify()
+
+    def _ensure_worker(self) -> None:
+        with self._queue_cond:
+            if self._closed:
+                return
+            if self._worker is not None and self._worker.is_alive():
+                return
+            self._worker = threading.Thread(
+                target=self._worker_loop, name="gamesub-termcache", daemon=True
+            )
+            self._worker.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._queue_cond:
+                while not self._queue and not self._closed:
+                    self._queue_cond.wait(0.5)
+                if self._closed and not self._queue:
+                    self._idle_event.set()
+                    return
+                batch = list(self._queue)
+                self._queue.clear()
+            changed = False
+            with self._lock:
+                for prefix, source, target in batch:
+                    key = self._key(prefix, source)
+                    if not key[1]:
+                        continue
+                    self._data[key] = (source, target)
+                    self._data.move_to_end(key)
+                    changed = True
+                while len(self._data) > self._max_size:
+                    self._data.popitem(last=False)
+                payload = self._build_payload_locked() if changed else None
+            if payload is not None:
+                self._write_payload(payload)
+            with self._queue_cond:
+                if not self._queue:
+                    self._idle_event.set()
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """等待后台缓存队列写完（测试/退出时用）。"""
+        return self._idle_event.wait(timeout)
+
+    def close(self, timeout: float = 2.0) -> None:
+        with self._queue_cond:
+            self._closed = True
+            self._queue_cond.notify_all()
+        worker = self._worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout)
 
     def match_terms(self, prefix: str, text: str, limit: int = 12) -> list[tuple[str, str]]:
         """找出当前文本中出现的已缓存术语（用于给 AI 提示译名）。"""
@@ -384,9 +473,14 @@ class TermCache:
         return matches[:limit]
 
     def clear(self) -> None:
+        self.flush(1.0)
+        with self._queue_cond:
+            self._queue.clear()
+            self._idle_event.set()
         with self._lock:
             self._data.clear()
-            self._save_locked()
+            payload = self._build_payload_locked()
+        self._write_payload(payload)
 
     def __len__(self) -> int:
         with self._lock:
@@ -1175,7 +1269,7 @@ class TranslationCache:
 
 
 class TranslationService:
-    """翻译器 + 缓存（整句 LRU + 持久化术语/人名小缓存）的统一入口。"""
+    """翻译器 + 缓存（整句 LRU + 持久化常用短句/术语小缓存）的统一入口。"""
 
     def __init__(
         self,
@@ -1247,8 +1341,9 @@ class TranslationService:
                 return term_cached, True, (time.perf_counter() - started) * 1000.0
         translation = self.translator.translate(text)
         self.cache.put(prefix, text, translation)
-        if self._term_cache_active() and _is_term_like(text) and len(translation) <= 40:
-            self.term_cache.put(self.term_prefix, text, translation)
+        if self._term_cache_active() and _is_term_like(text) and len(translation) <= 120:
+            # 后台异步写缓存：当前帧译文先返回显示，不等待磁盘写入
+            self.term_cache.put_async(self.term_prefix, text, translation)
         return translation, False, (time.perf_counter() - started) * 1000.0
 
     def warmup(self) -> None:
