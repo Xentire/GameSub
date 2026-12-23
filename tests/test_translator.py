@@ -1313,6 +1313,30 @@ class ServiceTermCacheTests(unittest.TestCase):
             )
             term_cache.close()
 
+    def test_glossary_hint_injected_for_short_sentence_with_cached_term(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            term_cache = TermCache(path=Path(tmp) / "term_cache.json")
+            session = FakeSession([FakeResponse(200, {"message": {"content": "你好，兰斯。"}})])
+            translator = OllamaTranslator(config(), session=session)
+            service = TranslationService(config(), cache=TranslationCache(), term_cache=term_cache)
+            service.translator = translator
+            service._attach_glossary()
+            term_cache.put(service.term_prefix, "Rance", "兰斯")
+            # 短句 "Hello, Rance" 同样会注入术语参考（不限于长句）
+            self.assertEqual(
+                term_cache.match_terms(service.term_prefix, "Hello, Rance"),
+                [("Rance", "兰斯")],
+            )
+            result, cached, _ = service.translate("Hello, Rance")
+            self.assertEqual(result, "你好，兰斯。")
+            self.assertFalse(cached)
+            system_prompt = session.calls[0][2]["json"]["messages"][0]["content"]
+            self.assertIn("Rance → 兰斯", system_prompt)
+            # 短句（≤4 词且 ≤32 字符）首次出现后仍会整句写入常用句缓存（后台异步）
+            self.assertTrue(term_cache.flush(2.0))
+            self.assertEqual(term_cache.get(service.term_prefix, "Hello, Rance"), "你好，兰斯。")
+            term_cache.close()
+
     def test_term_cache_can_be_disabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             term_cache = TermCache(path=Path(tmp) / "term_cache.json")

@@ -271,7 +271,7 @@ def _contains_term(text: str, term: str) -> bool:
     return term in text
 
 
-# 这些常见菜单/UI 短词虽然也会进入术语缓存，但不应作为长句的译名参考，避免误伤普通句子
+# 这些常见菜单/UI 短词虽然也会进入术语缓存，但不应作为句子的译名参考，避免误伤普通句子
 _GLOSSARY_STOPWORDS = frozenset(
     {
         "start", "continue", "exit", "quit", "options", "option", "settings", "setting",
@@ -304,7 +304,7 @@ _GLOSSARY_STOPWORDS = frozenset(
 
 
 def _looks_like_glossary_term(src: str) -> bool:
-    """把单个人名/专有名词（最多 3 个词）作为长句的译名参考，避免菜单词/整句误伤。"""
+    """把单个人名/专有名词（最多 3 个词）作为译名参考（AI 翻译的任意长度句子都会匹配），避免菜单词/整句误伤。"""
     text = str(src or "").strip()
     norm = normalize_text(text)
     if len(norm) < 3:
