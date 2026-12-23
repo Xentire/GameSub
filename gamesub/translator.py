@@ -349,18 +349,26 @@ class TermCache:
         self._idle_event.set()
         self._worker: threading.Thread | None = None
         self._closed = False
+        self._mtime = 0
         self._load()
 
-    def _load(self) -> None:
+    @staticmethod
+    def _file_mtime(path: Path) -> int:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    def _read_entries(self) -> list[tuple[tuple[str, str], tuple[str, str, bool]]]:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return
+            return []
         except (OSError, ValueError):
             _logger.warning("术语缓存读取失败，忽略：%s", self.path, exc_info=True)
-            return
+            return []
         if not isinstance(raw, dict):
-            return
+            return []
         loaded: list[tuple[tuple[str, str], tuple[str, str, bool]]] = []
         for prefix, entries in raw.items():
             if not isinstance(entries, dict):
@@ -377,14 +385,44 @@ class TermCache:
                 if not key or not dst:
                     continue
                 loaded.append(((str(prefix), str(key)), (src, dst, pinned)))
-        # 超出上限时只淘汰未锁定条目中最早的；锁定条目全部保留
+        return loaded
+
+    def _replace_from_entries(
+        self, loaded: list[tuple[tuple[str, str], tuple[str, str, bool]]]
+    ) -> None:
+        """用磁盘条目替换内存数据；超出上限时只淘汰未锁定条目中最早的，锁定条目全部保留。"""
         unpinned_count = sum(1 for _, (_, _, pinned) in loaded if not pinned)
         drop = max(0, unpinned_count - self._max_size)
+        self._data.clear()
         for key, value in loaded:
             if not value[2] and drop > 0:
                 drop -= 1
                 continue
             self._data[key] = value
+
+    def _load(self) -> None:
+        self._mtime = self._file_mtime(self.path)
+        self._replace_from_entries(self._read_entries())
+
+    def reload_if_changed(self) -> bool:
+        """检测 term_cache.json 是否被外部修改（手动编辑/其他进程），有变化则重新加载。
+
+        返回是否发生重载；调用方应同时清空内存整句 LRU，让新译文立即生效。
+        """
+        mtime = self._file_mtime(self.path)
+        if mtime == self._mtime:
+            return False
+        # 等后台异步队列落盘，避免旧队列条目覆盖外部修改
+        self.flush(2.0)
+        mtime_after = self._file_mtime(self.path)
+        if mtime_after == self._mtime:
+            return False
+        loaded = self._read_entries()
+        with self._lock:
+            self._replace_from_entries(loaded)
+            self._seen.clear()
+        self._mtime = mtime_after
+        return True
 
     def _evict_locked(self) -> bool:
         """按 LRU 淘汰未锁定条目，使未锁定条目数不超过上限；锁定条目永不自动清理。"""
@@ -413,6 +451,7 @@ class TermCache:
                     json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                 )
                 os.replace(tmp, self.path)
+                self._mtime = self._file_mtime(self.path)
             except OSError:
                 _logger.warning("术语缓存写入失败：%s", self.path, exc_info=True)
 
@@ -493,6 +532,30 @@ class TermCache:
     def pinned_count(self) -> int:
         with self._lock:
             return sum(1 for value in self._data.values() if value[2])
+
+    def legacy_count(self) -> int:
+        """旧版全局前缀（如 en|zh-CN）下的条目数量：当前模型/通道不会读取它们。"""
+        with self._lock:
+            return sum(1 for prefix, _key in self._data if is_legacy_term_prefix(prefix))
+
+    def prune_legacy(self, *, keep_pinned: bool = True) -> int:
+        """清理旧版全局前缀的缓存条目，释放缓存上限并避免用户改错范围。
+
+        默认保留锁定条目；返回实际清理的条数。
+        """
+        self.flush(2.0)
+        with self._lock:
+            keys = [
+                key
+                for key, value in self._data.items()
+                if is_legacy_term_prefix(key[0]) and (not keep_pinned or not value[2])
+            ]
+            for key in keys:
+                self._data.pop(key, None)
+            payload = self._build_payload_locked() if keys else None
+        if payload is not None:
+            self._write_payload(payload)
+        return len(keys)
 
     def put(self, prefix: str, text: str, translation: str) -> None:
         source = " ".join(str(text or "").split())
@@ -1417,6 +1480,16 @@ def translator_scope(config: AppConfig) -> str:
 def term_cache_prefix(config: AppConfig) -> str:
     """常用句/术语缓存前缀：语言对 + 通道/模型，避免弱模型错译污染强模型。"""
     return f"{config.source_language}|{config.target_language}|{translator_scope(config)}"
+
+
+def is_legacy_term_prefix(prefix: str) -> bool:
+    """判断是否为旧版全局前缀（仅语言对，如 en|zh-CN）。
+
+    旧版本把所有模型的译文混存在全局前缀下；新版本按「语言对|通道|引擎|地址|模型|API」
+    隔离查询，旧前缀条目当前配置不会再读取，只占缓存上限，需提示用户清理或迁移。
+    """
+    parts = str(prefix or "").split("|")
+    return len(parts) < 3
 
 
 class TranslationService:

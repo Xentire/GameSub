@@ -30,6 +30,7 @@ from gamesub.translator import (
     _tencent_authorization,
     build_system_prompt,
     create_translator,
+    is_legacy_term_prefix,
     is_valid_translation,
 )
 
@@ -1002,6 +1003,50 @@ class TermCacheTests(unittest.TestCase):
             self.assertEqual(cache.pinned_count(), 1)
             cache.close()
 
+    def test_legacy_prefix_detection_and_prune(self):
+        current = "en|zh-CN|ai|ollama|http://127.0.0.1:11434|qwen2.5:1.5b|tencent"
+        self.assertTrue(is_legacy_term_prefix("en|zh-CN"))
+        self.assertFalse(is_legacy_term_prefix(current))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            cache = TermCache(path=path)
+            cache.put("en|zh-CN", "Rance", "兰斯")
+            cache.put("en|zh-CN", "Pinned", "锁定")
+            cache.set_pinned("en|zh-CN", "Pinned", True)
+            cache.put(current, "Rance", "兰斯")
+            self.assertEqual(cache.legacy_count(), 2)
+            # 默认只清理未锁定的旧格式条目，锁定条目保留
+            removed = cache.prune_legacy()
+            self.assertEqual(removed, 1)
+            self.assertIsNone(cache.get("en|zh-CN", "Rance"))
+            self.assertEqual(cache.get("en|zh-CN", "Pinned"), "锁定")
+            self.assertEqual(cache.get(current, "Rance"), "兰斯")
+            self.assertEqual(cache.legacy_count(), 1)
+            # 显式 keep_pinned=False 才把锁定旧条目也清掉
+            self.assertEqual(cache.prune_legacy(keep_pinned=False), 1)
+            self.assertEqual(cache.legacy_count(), 0)
+            self.assertEqual(len(cache), 1)
+            reloaded = TermCache(path=path)
+            self.assertIsNone(reloaded.get("en|zh-CN", "Rance"))
+            self.assertEqual(reloaded.get(current, "Rance"), "兰斯")
+
+    def test_reload_if_changed_applies_external_edit(self):
+        current = "en|zh-CN|ai|ollama|http://127.0.0.1:11434|qwen2.5:1.5b|tencent"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            cache = TermCache(path=path)
+            cache.put(current, "Rance", "雷卡诺")
+            self.assertFalse(cache.reload_if_changed())
+            # 模拟用户手动编辑 term_cache.json
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw[current]["rance"]["translation"] = "兰斯"
+            path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            st = path.stat()
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+            self.assertTrue(cache.reload_if_changed())
+            self.assertEqual(cache.get(current, "Rance"), "兰斯")
+            self.assertFalse(cache.reload_if_changed())
+
     def test_entries_and_remove(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "c.json"
@@ -1211,6 +1256,40 @@ class ServiceTermCacheTests(unittest.TestCase):
             self.assertEqual(edited, "信长")
             self.assertTrue(cached_again)
             self.assertEqual(service.translator.calls, [])
+            term_cache.close()
+
+    def test_loading_legacy_global_prefix_does_not_shadow_current_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "term_cache.json"
+            term_cache = TermCache(path=path)
+            service = TranslationService(
+                config(), cache=TranslationCache(), term_cache=term_cache
+            )
+            self.assertNotEqual(service.term_prefix, "en|zh-CN")
+            # 旧版全局前缀里用户改成了“兰斯”，当前模型/通道范围里仍是旧的“雷卡诺”
+            term_cache.put("en|zh-CN", "Rance", "兰斯")
+            term_cache.put(service.term_prefix, "Rance", "雷卡诺")
+            fake = _RecordingTranslator("x", result="不应该调用")
+            service.translator = fake
+            service._attach_glossary()
+            result, cached, _ = service.translate("Rance")
+            # 只读当前生效范围的缓存（旧全局前缀不生效）
+            self.assertEqual(result, "雷卡诺")
+            self.assertTrue(cached)
+            self.assertEqual(fake.calls, [])
+
+            # 在当前生效范围里修改后，清空内存 LRU 立即生效
+            term_cache.flush(2.0)
+            term_cache.put(service.term_prefix, "Rance", "兰斯")
+            service.cache.clear()
+            result2, cached2, _ = service.translate("Rance")
+            self.assertEqual(result2, "兰斯")
+            self.assertTrue(cached2)
+            self.assertEqual(fake.calls, [])
+
+            # 清理旧格式缓存后，当前范围的修改不受影响
+            self.assertEqual(term_cache.prune_legacy(), 1)
+            self.assertEqual(term_cache.get(service.term_prefix, "Rance"), "兰斯")
             term_cache.close()
 
     def test_glossary_hint_injected_for_long_sentence_with_cached_term(self):

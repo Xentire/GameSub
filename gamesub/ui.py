@@ -55,6 +55,7 @@ from .translator import (
     TermCache,
     TranslationCache,
     TranslationService,
+    is_legacy_term_prefix,
     term_cache_prefix,
 )
 
@@ -81,19 +82,30 @@ def _make_icon() -> QIcon:
     return QIcon(pixmap)
 
 
-def _format_cache_scope(prefix: str) -> str:
-    """把缓存前缀格式化成便于阅读的“语言对 · 通道/模型”。"""
+def _format_cache_scope(prefix: str, current_prefix: str = "") -> str:
+    """把缓存前缀格式化成便于阅读的“语言对 · 通道/模型”，并标出是否当前生效范围。"""
     raw = str(prefix or "")
     parts = raw.split("|")
     if len(parts) >= 7:
         src, tgt, channel, engine, _base, model, provider = parts[:7]
         lang = f"{src}→{tgt}"
         if channel == "ai":
-            return f"{lang} · AI · {engine} · {model}"
-        if channel == "api":
-            return f"{lang} · 翻译API · {provider}"
-        return f"{lang} · 混合 · {engine}/{model} · {provider}"
-    return raw
+            text = f"{lang} · AI · {engine} · {model}"
+        elif channel == "api":
+            text = f"{lang} · 翻译API · {provider}"
+        else:
+            text = f"{lang} · 混合 · {engine}/{model} · {provider}"
+    elif len(parts) == 2:
+        text = f"{parts[0]}→{parts[1]}"
+    else:
+        text = raw or "（未知范围）"
+    if is_legacy_term_prefix(raw):
+        return f"{text} · 旧格式全局（不生效）"
+    if current_prefix and raw != current_prefix:
+        return f"{text} · 非当前模型（不生效）"
+    if current_prefix:
+        return f"{text} · 当前"
+    return text
 
 
 class TermCacheDialog(QDialog):
@@ -127,17 +139,18 @@ class TermCacheDialog(QDialog):
         self.search_edit.textChanged.connect(self._apply_filter)
         top.addWidget(self.search_edit, 1)
         self.scope_combo = QComboBox()
-        self.scope_combo.addItem("全部范围", "all")
-        self.scope_combo.addItem("仅当前模型/通道", "current")
+        self.scope_combo.addItem("仅当前模型/通道（生效范围，推荐）", "current")
+        self.scope_combo.addItem("全部范围（含旧格式/其他模型，不生效）", "all")
         self.scope_combo.currentIndexChanged.connect(self._apply_filter)
         top.addWidget(self.scope_combo)
         layout.addLayout(top)
 
-        scope_text = _format_cache_scope(self._current_prefix)
+        scope_text = _format_cache_scope(self._current_prefix, self._current_prefix)
         hint = QLabel(
-            f"当前范围：{scope_text}。双击「译文」单元格即可修改，改完点「保存修改」立即生效；"
-            "勾选「锁定」的条目不会被 LRU 自动淘汰，也不会被「清空缓存」清掉。"
-            "精确相同的文本会直接使用你改后的译文（AI / 翻译 API 通道都生效）；"
+            f"当前生效范围：{scope_text}。默认只显示当前生效的缓存条目——"
+            "改译文请务必改在这里显示的条目；旧格式（全局）和其他模型/通道的条目当前配置不会读取。\n"
+            "双击「译文」单元格即可修改，改完点「保存修改」立即生效；勾选「锁定」的条目不会被 LRU 自动淘汰，"
+            "也不会被「清空缓存」清掉。精确相同的文本会直接使用你改后的译文（AI / 翻译 API 通道都生效）；"
             "AI 长句中出现已缓存的单词/人名术语时也会作为译名参考。"
         )
         hint.setObjectName("subtitleLabel")
@@ -165,6 +178,12 @@ class TermCacheDialog(QDialog):
         self.add_btn.clicked.connect(self._add_row)
         self.delete_btn = QPushButton("删除选中")
         self.delete_btn.clicked.connect(self._delete_selected)
+        self.prune_legacy_btn = QPushButton("清理旧格式缓存")
+        self.prune_legacy_btn.setToolTip(
+            "删除旧版全局前缀（如 en|zh-CN）下的缓存条目：当前模型/通道不会读取它们，"
+            "只会占用缓存上限。默认保留已锁定的旧格式条目。"
+        )
+        self.prune_legacy_btn.clicked.connect(self._prune_legacy)
         self.refresh_btn = QPushButton("刷新")
         self.refresh_btn.clicked.connect(self._reload)
         self.save_btn = QPushButton("保存修改")
@@ -174,6 +193,7 @@ class TermCacheDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         buttons.addWidget(self.add_btn)
         buttons.addWidget(self.delete_btn)
+        buttons.addWidget(self.prune_legacy_btn)
         buttons.addWidget(self.refresh_btn)
         buttons.addStretch(1)
         buttons.addWidget(self.save_btn)
@@ -185,6 +205,7 @@ class TermCacheDialog(QDialog):
         entries = self.term_cache.entries()
         entries.sort(key=lambda item: (item["prefix"], item["source"].casefold()))
         self._all_entries = entries
+        self.prune_legacy_btn.setEnabled(self.term_cache.legacy_count() > 0)
         self._apply_filter()
 
     def _apply_filter(self, *_args) -> None:
@@ -212,7 +233,9 @@ class TermCacheDialog(QDialog):
             )
             pin_item.setData(Qt.ItemDataRole.UserRole, pinned)
             pin_item.setToolTip("勾选后该条目不会被 LRU 自动淘汰，也不会被「清空缓存」清掉。")
-            scope_item = QTableWidgetItem(_format_cache_scope(str(entry["prefix"])))
+            scope_item = QTableWidgetItem(
+                _format_cache_scope(str(entry["prefix"]), self._current_prefix)
+            )
             scope_item.setToolTip(str(entry["prefix"]))
             scope_item.setFlags(scope_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             source_item = QTableWidgetItem(str(entry["source"]))
@@ -237,7 +260,9 @@ class TermCacheDialog(QDialog):
         )
         pin_item.setCheckState(Qt.CheckState.Unchecked)
         pin_item.setData(Qt.ItemDataRole.UserRole, False)
-        scope_item = QTableWidgetItem(_format_cache_scope(self._current_prefix))
+        scope_item = QTableWidgetItem(
+            _format_cache_scope(self._current_prefix, self._current_prefix)
+        )
         scope_item.setToolTip(self._current_prefix)
         scope_item.setFlags(scope_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         source_item = QTableWidgetItem("")
@@ -276,6 +301,25 @@ class TermCacheDialog(QDialog):
             self._on_changed()
         self._reload()
 
+    def _prune_legacy(self) -> None:
+        legacy = self.term_cache.legacy_count()
+        if legacy <= 0:
+            QMessageBox.information(self, "清理旧格式缓存", "没有旧格式（全局前缀）缓存需要清理。")
+            return
+        if QMessageBox.question(
+            self,
+            "清理旧格式缓存",
+            f"发现 {legacy} 条旧格式（全局前缀，例如 en|zh-CN）缓存。\n\n"
+            "这些条目当前模型/通道不会读取，只会占用缓存上限；已锁定的旧格式条目会保留。\n"
+            "确定清理吗？",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        removed = self.term_cache.prune_legacy()
+        if removed and callable(self._on_changed):
+            self._on_changed()
+        self._reload()
+        QMessageBox.information(self, "清理旧格式缓存", f"已清理 {removed} 条旧格式缓存。")
+
     def _save(self) -> None:
         translation_updates: list[tuple[str, str, str]] = []
         pin_updates: list[tuple[str, str, bool]] = []
@@ -309,6 +353,11 @@ class TermCacheDialog(QDialog):
         if not translation_updates and not pin_updates:
             QMessageBox.information(self, "保存修改", "没有需要保存的修改。")
             return
+        # 编辑了非当前生效范围（旧格式全局 / 其他模型）的条目时提醒用户：当前配置不会读取
+        non_current_edits = sum(
+            1 for prefix, _source, _value in [*translation_updates, *pin_updates]
+            if prefix != self._current_prefix
+        )
         # 先等待后台异步队列落盘，避免旧的异步写入覆盖刚编辑的译文
         self.term_cache.flush(2.0)
         for prefix, source, translation in translation_updates:
@@ -318,7 +367,15 @@ class TermCacheDialog(QDialog):
         if callable(self._on_changed):
             self._on_changed()
         self._reload()
-        QMessageBox.information(self, "保存修改", f"已保存 {len(changed_rows)} 条修改。")
+        message = f"已保存 {len(changed_rows)} 条修改。"
+        if non_current_edits:
+            message += (
+                f"\n\n注意：其中 {non_current_edits} 条属于旧格式（全局）或其他模型/通道范围，"
+                "当前配置不会读取，翻译不会按这些修改生效。\n"
+                "请把范围切到「仅当前模型/通道」，在带有「· 当前」标记的条目上修改；"
+                "或点「清理旧格式缓存」清掉旧条目后重新添加。"
+            )
+        QMessageBox.information(self, "保存修改", message)
 
 
 class MainWindow(QMainWindow):
@@ -347,6 +404,7 @@ class MainWindow(QMainWindow):
         self._hotkey_id = 0x4753  # "GS"
         self._hotkey_registered = False
         self._loading = False
+        self._last_term_reload_check = 0.0
 
         self._build_ui()
         self._register_signals()
@@ -905,10 +963,15 @@ class MainWindow(QMainWindow):
     def _sync_term_cache_fields(self) -> None:
         count = len(self.term_cache)
         pinned = self.term_cache.pinned_count()
+        legacy = self.term_cache.legacy_count()
         if pinned:
             self.term_cache_label.setText(f"已缓存 {count} 条（锁定 {pinned}）")
         else:
             self.term_cache_label.setText(f"已缓存 {count} 条常用句/术语")
+        if legacy:
+            self.term_cache_label.setText(
+                f"{self.term_cache_label.text()} · 旧格式 {legacy} 条（不生效）"
+            )
         self.clear_term_cache_btn.setEnabled(
             count - pinned > 0 and self.term_cache_check.isChecked()
         )
@@ -946,6 +1009,10 @@ class MainWindow(QMainWindow):
         self._update_detail("常用句缓存已更新，后续翻译会使用修改后的译文。")
 
     def _open_term_cache_dialog(self) -> None:
+        # 打开前先同步磁盘上的外部修改（例如手动编辑 term_cache.json）
+        if self.term_cache.reload_if_changed():
+            self.cache.clear()
+            self._sync_term_cache_fields()
         try:
             current_prefix = term_cache_prefix(self._collect_config())
         except Exception:  # noqa: BLE001
@@ -1308,7 +1375,24 @@ class MainWindow(QMainWindow):
         self._update_detail(message)
 
     # ------------------------------------------------------------------ 定时刷新覆盖层
+    def _check_term_cache_external_change(self) -> None:
+        """每秒最多检查一次 term_cache.json 是否被外部修改；有变化则重载并清空内存 LRU。"""
+        now = time.monotonic()
+        if now - self._last_term_reload_check < 1.0:
+            return
+        self._last_term_reload_check = now
+        try:
+            reloaded = self.term_cache.reload_if_changed()
+        except Exception:  # noqa: BLE001
+            _logger.warning("检测缓存在线修改失败", exc_info=True)
+            return
+        if reloaded:
+            self.cache.clear()
+            self._sync_term_cache_fields()
+            self._update_detail("检测到 term_cache.json 被外部修改，已重新加载并清空内存旧译文。")
+
     def _tick(self) -> None:
+        self._check_term_cache_external_change()
         if not self._running or self._active_config is None:
             return
         cfg = self._active_config
