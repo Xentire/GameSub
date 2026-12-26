@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
@@ -9,6 +10,13 @@ _logger = logging.getLogger("gamesub.config")
 
 
 def project_root() -> Path:
+    """程序数据目录：源码运行时为项目根目录；打包成 exe 后为 exe 所在目录。
+
+    这样 config.json / profiles / global_cache.json / logs 始终放在 exe 旁边（便携），
+    不会写进 PyInstaller 的临时解压目录。
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
 
 

@@ -138,7 +138,7 @@
 ## 环境要求
 
 - Windows 10 / 11（需要 Windows Graphics Capture，Win10 1903+）
-- Python 3.10+（开发使用 3.12 / 3.13）
+- 直接用打包好的 `GameSub.exe` 不需要安装 Python；从源码运行需要 Python 3.10+（开发使用 3.12 / 3.13）
 - 以下二选一：
   - **本地免费**：[Ollama](https://ollama.com/) + 小模型
     ```powershell
@@ -179,6 +179,39 @@ python -m venv .venv
 4. 游戏用**无边框窗口 / 窗口化全屏**模式运行（独占全屏无法被抓帧，也无法显示置顶覆盖层）。
 5. 可先点「测试翻译」验证当前通道能否正常出中文译文。
 6. 点「开始字幕（F8）」或按 **F8** 开关；切到游戏窗口即可看到画面中英文文本旁的中文译文。
+
+## 直接使用 exe
+
+打包好的单文件程序在 `dist/GameSub.exe`，双击即可运行（无需安装 Python / 依赖）：
+
+- 首次启动会解压运行库，可能需要几秒；之后操作与源码版完全一致。
+- **`config.json`、`profiles/`、`global_cache.json`、`logs/` 都保存在 exe 所在目录**（便携模式）。请把 exe 放在有写入权限的普通文件夹（如桌面或 `D:\Tools\GameSub\`），不要放在 `C:\Program Files` 等只读目录。
+- 旧版本升级：直接用新的 `GameSub.exe` 覆盖旧 exe 即可，配置与缓存文件不受影响。
+- 本地模型仍需要本机 Ollama 在后台运行；云端 API / 翻译 API 仍需要网络与相应凭证。
+
+## 打包 exe（开发 / 发布）
+
+每次功能或版本迭代后，用下面的命令重新生成单文件 exe（版本号取自 `gamesub/version.py`，会写入 exe 文件属性）：
+
+```powershell
+cd D:\table\project\GameSub
+.\.venv\Scripts\python.exe -m pip install pyinstaller   # 首次打包需要
+.\.venv\Scripts\python.exe scripts\build_exe.py
+```
+
+- 输出：`dist\GameSub.exe`（`build/` 是 PyInstaller 临时目录、`dist/` 是产物，均已加入 `.gitignore`）。
+- 构建脚本会自动生成/复用应用图标 `assets/gamesub.ico`、打包 RapidOCR 的 ONNX 模型与 `windows_capture` 原生库，并写入版本资源。
+- 可选参数：`--no-clean` 增量构建更快；`--onedir` 打成目录（启动更快，但要整个目录分发）；`--clean-icon` 重新生成图标。
+- 打包后可自检 OCR 模型与抓帧库是否完整（成功时退出码 0，结果写入 exe 同目录 `logs/selftest.txt`）：
+
+  ```powershell
+  $env:GAMESUB_SELFTEST = "1"
+  .\dist\GameSub.exe
+  Get-Content .\dist\logs\selftest.txt   # 应包含 windows_capture=ok、ocr=ok
+  ```
+
+- GitHub Actions：推送形如 `v0.4.0` 的版本 tag 时，`.github/workflows/build-exe.yml` 会自动跑单元测试、构建 `GameSub.exe`、执行自检并把 exe 上传到对应 GitHub Release；也可以在 Actions 页面手动触发 workflow 下载构建产物。
+- 每次发版前建议先改 `gamesub/version.py` 的 `__version__`，再提交、打 tag、推送；用户只需下载新的 `GameSub.exe` 覆盖旧文件。
 
 ## 在线 API 自测
 
@@ -312,11 +345,15 @@ GameSub/
 ├── scripts/
 │   ├── bench_model.py      翻译模型延迟/质量基准
 │   ├── api_smoke_test.py   在线 API 自测（AI 厂商 + 腾讯云 / 百度翻译 + 混合通道）
+│   ├── build_exe.py        打包 Windows 单文件 exe（PyInstaller + 图标 + 版本资源 + 自动收集 OCR 模型/抓帧库）
 │   └── e2e_test.py         端到端自测（合成字幕窗口 → 抓帧 → OCR → 翻译 → Overlay）
+├── assets/gamesub.ico      应用图标（源码运行与打包 exe 共用）
+├── .github/workflows/build-exe.yml  推送 v* tag 或手动触发：测试 → 构建 GameSub.exe → 自检 → 上传/Release
 ├── docs/screenshot.png     效果预览
+├── dist/GameSub.exe        打包产物（gitignore，不上传源码仓库；发布时作为 Release 附件）
 ├── profiles/<档案名>.json  运行时生成的每游戏缓存档案（gitignore，不上传；旧 term_cache.json 首次升级自动迁移为 profiles/default.json）
 ├── global_cache.json       用户手动维护的全局词条（gitignore，不上传；程序只读，所有游戏档案共用）
-└── tests/                  单元测试（字幕清洗、翻译器、多厂商接口、缓存、缓存档案、全局词条、上下文、双语布局避让）
+└── tests/                  单元测试（字幕清洗、翻译器、多厂商接口、缓存、缓存档案、全局词条、打包路径、上下文、双语布局避让）
 ```
 
 ## 已知限制

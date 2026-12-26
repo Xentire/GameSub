@@ -6,7 +6,7 @@ import sys
 from logging.handlers import RotatingFileHandler
 
 from gamesub.config import log_dir
-from gamesub.version import APP_NAME
+from gamesub.version import APP_NAME, __version__
 
 
 def setup_logging() -> None:
@@ -23,8 +23,44 @@ def setup_logging() -> None:
     )
 
 
+def _write_selftest_report(lines: list[str]) -> None:
+    directory = log_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "selftest.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _selftest() -> int:
+    """打包后的 exe 自检：验证 OCR 模型资源与抓帧原生库已正确打进包。"""
+    from gamesub.config import project_root
+
+    lines = [f"version={__version__}", f"root={project_root()}"]
+    try:
+        from windows_capture import WindowsCapture  # noqa: F401
+
+        lines.append("windows_capture=ok")
+        from gamesub.ocr import OcrService
+
+        ocr = OcrService(threads=2)
+        ocr.ensure_loaded()
+        lines.append("ocr=ok")
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"error={exc!r}")
+        try:
+            _write_selftest_report(lines)
+        except OSError:
+            pass
+        return 1
+    try:
+        _write_selftest_report(lines)
+    except OSError:
+        pass
+    return 0
+
+
 def main() -> int:
     setup_logging()
+    if os.environ.get("GAMESUB_SELFTEST") == "1":
+        return _selftest()
     from gamesub.windows import set_dpi_awareness
 
     set_dpi_awareness()

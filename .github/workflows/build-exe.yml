@@ -1,0 +1,58 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build GameSub.exe
+        run: python scripts/build_exe.py
+
+      - name: Self-test packaged exe
+        shell: pwsh
+        run: |
+          $env:GAMESUB_SELFTEST = "1"
+          $process = Start-Process -FilePath "dist\GameSub.exe" -PassThru -Wait
+          if ($process.ExitCode -ne 0) {
+            Get-Content "dist\logs\selftest.txt" -ErrorAction SilentlyContinue
+            exit 1
+          }
+          Get-Content "dist\logs\selftest.txt"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GameSub-windows
+          path: dist/GameSub.exe
+
+      - name: Attach to GitHub Release (tags)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${{ github.ref_name }}" 2>$null
+          if ($LASTEXITCODE -ne 0) { gh release create "${{ github.ref_name }}" --generate-notes }
+          gh release upload "${{ github.ref_name }}" "dist\GameSub.exe" --clobber
