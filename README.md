@@ -18,6 +18,7 @@
 - **可选上下文翻译（AI 通道）**：打开后把最近几轮原文和译文一起交给 AI，按语境理解代词、语气和剧情；关闭则每次只发送当前这一句，速度最快、最省 token。机器翻译 API 不支持上下文
 - **默认关闭深度思考**：实时字幕优先速度。支持「关闭 / 自动 / 开启」三档思考模式，兼顾速度与翻译质量
 - **UI 噪声过滤**：自动忽略 `FPS ...`（含帧率箭头/数字）、`Discord`、`ESC`、`ConfigAutoSkip`、`Auto`、`Skip`、`System Settings Help ...` 等游戏边框/按钮/平台叠加文字，不浪费翻译也不遮挡画面；翻译失败的文本块会短暂跳过重试，避免每帧卡在同一处
+- **OCR 乱码过滤与防闪烁**：花体/像素字体被 OCR 读出的乱码（如 `QRDIEIR`、`GGANANAGA`、`TT86`）用「结构规则 + 英文词形布隆过滤器」保守过滤；新场景需连续两次一致识别才切换，同一场景的轻微 OCR 抖动不重复翻译，译文不变且原位置仍合法时不重新布局/重绘覆盖层
 - **译文语言校验**：模型输出若仍是英文（英译英）会自动用更严格的提示词重试；机器翻译 API 的输出同样会校验目标语言；选择「自动」思考模式时还会在失败后开启思考再试一次
 - 纯屏幕捕获 + 置顶覆盖层，不注入游戏、不读内存、不改游戏文件
 - 本地 OCR（RapidOCR / PP-OCR，ONNX Runtime CPU）
@@ -334,7 +335,8 @@ GameSub/
 │   ├── windows.py          Win32：窗口枚举、客户区坐标、前台判断、全局热键
 │   ├── capture.py          抓帧：Windows Graphics Capture + PrintWindow 兜底
 │   ├── ocr.py              RapidOCR（PP-OCR ONNX）封装
-│   ├── subtitle.py         字幕行提取、文本块划分、外接框定位、噪声过滤、相似度判断
+│   ├── subtitle.py         字幕行提取、文本块划分、外接框定位、噪声过滤、OCR 乱码过滤、相似度判断
+│   ├── data/en_words.bloom 英文词形布隆过滤器（OCR 全大写乱码判断用，打包时随 gamesub/data 一起带入）
 │   ├── translator.py       Ollama / OpenAI 兼容 / Claude / 腾讯云 TMT / 百度翻译 / 混合路由 + 整句 LRU + 持久化常用句缓存（后台异步写入）+ 上下文
 │   ├── pipeline.py         后台线程：抓帧 → OCR → 翻译 → 信号（含原文字幕框与避让框）
 │   ├── overlay.py          置顶、鼠标穿透的字幕覆盖层 + 双语避让布局
@@ -345,7 +347,8 @@ GameSub/
 ├── scripts/
 │   ├── bench_model.py      翻译模型延迟/质量基准
 │   ├── api_smoke_test.py   在线 API 自测（AI 厂商 + 腾讯云 / 百度翻译 + 混合通道）
-│   ├── build_exe.py        打包 Windows 单文件 exe（PyInstaller + 图标 + 版本资源 + 自动收集 OCR 模型/抓帧库）
+│   ├── build_exe.py        打包 Windows 单文件 exe（PyInstaller + 图标 + 版本资源 + 自动收集 OCR 模型/抓帧库/词形过滤器）
+│   ├── build_word_bloom.py 从英文词表重新生成 gamesub/data/en_words.bloom
 │   └── e2e_test.py         端到端自测（合成字幕窗口 → 抓帧 → OCR → 翻译 → Overlay）
 ├── assets/gamesub.ico      应用图标（源码运行与打包 exe 共用）
 ├── .github/workflows/build-exe.yml  推送 v* tag 或手动触发：测试 → 构建 GameSub.exe → 自检 → 上传/Release

@@ -22,6 +22,16 @@ def _overlap_area(a: QRect, b: QRect) -> int:
     return inter.width() * inter.height()
 
 
+def _box_key(value):
+    """把比例坐标按 0.001（1080p 约 1px）量化，忽略 OCR 框亚像素级抖动。"""
+    if not value:
+        return None
+    try:
+        return tuple(round(float(v), 3) for v in value)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
 def compute_overlay_geometry(
     target: QRect,
     width: int,
@@ -329,10 +339,11 @@ class SubtitleOverlay(QWidget):
         new_source = QRect(source) if source is not None else None
         new_obstacles = [QRect(r) for r in (obstacles or []) if r is not None and not r.isEmpty()]
         new_side = bool(prefer_side)
+        old_target = self._target
         text_changed = self._text != text or self._original != original
         changed = (
             text_changed
-            or self._target != new_target
+            or old_target != new_target
             or self._source_rect != new_source
             or self._obstacles != new_obstacles
             or self._prefer_side != new_side
@@ -347,18 +358,47 @@ class SubtitleOverlay(QWidget):
             if self.isVisible():
                 self.hide()
             return
-        if changed or not self._placed_once:
+        need_relayout = changed or not self._placed_once
+        # 译文没变时，如果现有位置仍然合法（窗口没动、没压到新障碍），就不要因为
+        # OCR 框轻微抖动而移动/重绘浮层，避免字幕框跳动或闪烁。
+        if (
+            need_relayout
+            and not text_changed
+            and self._placed_once
+            and old_target == new_target
+            and self.isVisible()
+            and self._geometry_still_valid()
+        ):
+            need_relayout = False
+        if need_relayout:
             self._relayout()
             self._placed_once = True
-        # 只在首次显示或文本变化时置顶，避免高频 raise_() 干扰游戏窗口
+        # 只在首次显示时置顶；之后保持 WindowStaysOnTopHint 即可，避免高频 raise_() 引发闪烁
         if not self._native_ready:
             self._native_ready = True
             make_overlay_window(int(self.winId()))
         if not self.isVisible():
             self.show()
             self.raise_()
-        elif text_changed:
-            self.raise_()
+
+    def _geometry_still_valid(self) -> bool:
+        """当前浮层位置是否仍完全在目标窗口内，且没有压住原文字幕/其他文字框。"""
+        if self._target is None:
+            return False
+        geo = self.geometry()
+        if geo.isEmpty():
+            return False
+        pad = 2
+        bounds = self._target.adjusted(pad, pad, -pad, -pad)
+        if not bounds.contains(geo):
+            return False
+        obstacles = list(self._obstacles)
+        if self._source_rect is not None and self._source_rect not in obstacles:
+            obstacles.append(self._source_rect)
+        for obstacle in obstacles:
+            if _overlap_area(geo, obstacle) > 0:
+                return False
+        return True
 
     def clear_subtitle(self) -> None:
         self._text = ""
@@ -414,7 +454,8 @@ class SubtitleOverlay(QWidget):
             bottom_margin=self._bottom_margin,
             prefer_side=self._prefer_side,
         )
-        self.setGeometry(geo)
+        if geo != self.geometry():
+            self.setGeometry(geo)
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -527,11 +568,11 @@ class SubtitleOverlayManager:
                     str(item.get("translated") or ""),
                     str(item.get("original") or ""),
                     str(item.get("kind") or ""),
-                    repr(item.get("source")),
+                    _box_key(item.get("source")),
                 )
                 for item in clean_items
             ),
-            repr(clean_obstacles),
+            tuple(_box_key(box) for box in clean_obstacles),
         )
         if key == self._scene_key:
             return
@@ -597,12 +638,8 @@ class SubtitleOverlayManager:
 
         def sort_key(pair: tuple[int, dict]):
             idx, item = pair
-            src = item.get("source") or (0.0, 0.0, 0.0, 0.0)
-            try:
-                area = max(0.0, float(src[2]) - float(src[0])) * max(0.0, float(src[3]) - float(src[1]))
-            except (TypeError, ValueError, IndexError):
-                area = 0.0
-            return (0 if item.get("kind") == "dialogue" else 1, -area, idx)
+            # 对话优先放置；其余保持 pipeline 的稳定顺序，避免 OCR 框面积抖动导致浮层互换
+            return (0 if item.get("kind") == "dialogue" else 1, idx)
 
         ordered = [item for _, item in sorted(indexed, key=sort_key)]
         placed: list[QRect] = []

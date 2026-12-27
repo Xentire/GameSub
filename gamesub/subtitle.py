@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
@@ -18,6 +21,256 @@ _QUOTE_PAIRS = {
     "『": "』",
 }
 _LEADING_LABEL_RE = re.compile(r"^(?:译文|翻译|字幕|Translation|Chinese|English)\s*[:：]\s*", re.IGNORECASE)
+
+# ---------------------------------------------------------------------------
+# OCR 乱码过滤
+#
+# 花体/像素字体、动态标题和背景装饰经常被 OCR 读成一串似英文的乱码
+# （例如 "QRDIEIR"、"GGANANAGA"、"TT86"）。这些文本每次识别结果都不同，
+# 会不断刷新场景、触发翻译并让覆盖层闪烁，还会污染常用句缓存。
+# 这里用「结构规则 + 常见英文词形布隆过滤器」做保守过滤：
+#   - 明确的短碎片、全大写未知词、数字/字母混合编码、怪异大小写直接丢弃；
+#   - 正常大小写的台词/人名/非英语菜单词不要求命中词表，避免误伤。
+# 词形过滤器只用于帮助判断全大写字符串是否为真实英文单词。
+# ---------------------------------------------------------------------------
+_VOWELS = frozenset("aeiouy")
+_WORD_BLOOM_PATH = Path("gamesub") / "data" / "en_words.bloom"
+_WORD_BLOOM: bytes | None = None
+_WORD_BLOOM_LOADED = False
+
+
+def _word_bloom() -> bytes | None:
+    global _WORD_BLOOM, _WORD_BLOOM_LOADED
+    if _WORD_BLOOM_LOADED:
+        return _WORD_BLOOM
+    _WORD_BLOOM_LOADED = True
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / _WORD_BLOOM_PATH)
+    candidates.append(Path(__file__).resolve().parent.parent / _WORD_BLOOM_PATH)
+    candidates.append(Path(__file__).resolve().parent / "data" / "en_words.bloom")
+    for path in candidates:
+        try:
+            if path.is_file():
+                _WORD_BLOOM = path.read_bytes()
+                break
+        except OSError:
+            continue
+    return _WORD_BLOOM
+
+
+def _bloom_has(word: str) -> bool:
+    data = _word_bloom()
+    if not data:
+        return False
+    digest = hashlib.blake2b(word.encode("ascii", "ignore"), digest_size=16).digest()
+    h1 = int.from_bytes(digest[:8], "little")
+    h2 = int.from_bytes(digest[8:], "little") | 1
+    total_bits = len(data) * 8
+    for index in range(4):
+        bit = (h1 + index * h2) % total_bits
+        if not (data[bit >> 3] & (1 << (bit & 7))):
+            return False
+    return True
+
+
+def _known_english_word(word: str) -> bool:
+    """近似词形判断：命中常见英文词，或去掉常见屈折后缀后命中词干。"""
+    w = word.lower().strip("'")
+    if len(w) < 2 or not w.isalpha():
+        return False
+    if _bloom_has(w):
+        return True
+    stems: set[str] = set()
+    if w.endswith("s") and len(w) > 3:
+        stems.add(w[:-1])
+    if w.endswith("es") and len(w) > 4:
+        stems.add(w[:-2])
+    if w.endswith("ies") and len(w) > 4:
+        stems.add(w[:-3] + "y")
+    if w.endswith("ed") and len(w) > 4:
+        stem = w[:-2]
+        if len(stem) >= 4:
+            stems.add(stem)
+        if len(stem) >= 4:
+            stems.add(w[:-1])
+        if len(w) > 5 and w[-3] == w[-4]:
+            stems.add(w[:-3])
+    if w.endswith("ing") and len(w) > 5:
+        stem = w[:-3]
+        if len(stem) >= 4:
+            stems.add(stem)
+            stems.add(stem + "e")
+        if len(w) > 6 and w[-4] == w[-5]:
+            stems.add(w[:-4])
+    if w.endswith("er") and len(w) > 5:
+        stem = w[:-2]
+        if len(stem) >= 4:
+            stems.add(stem)
+            stems.add(w[:-1])
+    if w.endswith("ly") and len(w) > 4:
+        stems.add(w[:-2])
+    return any(len(stem) >= 3 and _bloom_has(stem) for stem in stems)
+
+
+# 短词/缩写/游戏 UI 常见词：这些词即使不在英文词表里也保留
+_SHORT_WORD_OK = frozenset(
+    {
+        "ok", "no", "yes", "up", "on", "in", "it", "is", "to", "of", "or", "as", "at",
+        "by", "do", "go", "he", "if", "me", "my", "so", "us", "we", "an", "am", "be",
+        "hi", "ha", "oh", "ah", "eh", "um", "yo", "em", "er", "tv", "pc", "ai", "id",
+        "hp", "mp", "xp", "sp", "ap", "gp", "cp", "wp", "lv", "vs", "ui", "se", "op",
+        "ed", "pv", "mv", "cm", "dj", "mc", "pr", "hr", "qa", "xd", "rb", "lb", "lt",
+        "rt", "ls", "rs", "fps", "dps", "tps", "rts", "rpg", "npc", "dlc", "exp", "esc",
+        "bgm", "vsync", "msaa", "hud", "gui", "api", "cpu", "gpu", "ram", "usb", "dns",
+        "url", "2d", "3d", "4k", "hd", "sd", "max", "min", "auto", "os", "gm", "pm",
+        "am", "lm", "rm", "vol", "ver", "cfg", "opt", "msg", "err", "sys", "img",
+    }
+)
+_UPPER2_OK = frozenset(
+    {
+        "OK", "NO", "UP", "ON", "HP", "MP", "XP", "SP", "AP", "GP", "CP", "WP", "LV",
+        "VS", "UI", "AI", "ID", "TV", "PC", "RB", "LB", "LT", "RT", "LS", "RS", "2D",
+        "3D", "4K", "HD", "SD", "EX", "PV", "MV", "DJ", "MC", "PR", "HR", "IT", "GM",
+        "PM", "AM", "LM", "RM", "VOL", "VER", "OPT", "CFG", "MSG", "ERR", "SYS",
+    }
+)
+_UI_WORDS = frozenset(
+    {
+        "exit", "quit", "game", "load", "save", "back", "next", "skip", "play", "help",
+        "info", "item", "gold", "menu", "home", "open", "new", "map", "yes", "off",
+        "start", "stop", "end", "use", "buy", "run", "win", "lose", "star", "the",
+        "and", "you", "for", "not", "are", "but", "all", "any", "can", "day", "get",
+        "got", "has", "her", "him", "his", "how", "its", "let", "may", "now", "old",
+        "one", "our", "out", "own", "put", "say", "see", "set", "she", "too", "top",
+        "try", "two", "was", "way", "who", "why", "yet", "options", "option",
+        "settings", "setting", "controls", "control", "keyboard", "gamepad", "audio",
+        "video", "graphics", "sound", "music", "volume", "brightness", "display",
+        "subtitle", "subtitles", "language", "english", "character", "characters",
+        "voices", "voice", "resume", "continue", "credits", "inventory", "campaign",
+        "return", "select", "confirm", "cancel", "apply", "done", "close", "pause",
+        "retry", "restart", "title", "main", "fullscreen", "windowed", "reset", "undo",
+        "level", "stage", "chapter", "score", "health", "mana", "energy", "speed",
+        "shop", "store", "sell", "trade", "equip", "status", "quest", "journal",
+        "skill", "skills", "magic", "attack", "defend", "dodge", "block", "jump",
+        "crouch", "sprint", "interact", "take", "drop", "give", "talk", "read", "look",
+        "wait", "sleep", "wake", "enter", "leave", "follow", "here", "there", "where",
+        "what", "when", "which", "error", "warning", "loading", "loaded", "saving",
+        "saved", "ready", "connect", "connecting", "disconnect", "online", "offline",
+        "player", "players", "enemy", "enemies", "ally", "allies", "boss", "mission",
+        "objective", "complete", "completed", "failed", "success", "victory", "defeat",
+        "gameover", "checkpoint", "newgame", "loadgame", "savegame", "quitgame",
+        "vsync", "msaa", "auto", "fps", "area", "areas", "names", "name", "local",
+        "full", "no", "off", "on", "yes", "ok", "exit", "quit", "load", "save",
+    }
+)
+
+
+def _vowel_ratio(text: str) -> float:
+    return sum(1 for ch in text if ch in _VOWELS) / max(1, len(text))
+
+
+def _max_consonant_run(text: str) -> int:
+    best = run = 0
+    for ch in text:
+        if ch.isalpha() and ch not in _VOWELS:
+            run += 1
+            best = max(best, run)
+        else:
+            run = 0
+    return best
+
+
+def _is_weird_mixed_case(token: str) -> bool:
+    if token.islower() or token.isupper() or token.istitle():
+        return False
+    if len(token) <= 4:
+        return True  # e.g. WTyu / NIlG / aKGnY / mrT
+    if re.fullmatch(r"[A-Z][a-z]{2,}(?:[A-Z][a-z]{2,})*(?:[A-Z]{1,3})?", token):
+        return False
+    if re.fullmatch(r"[A-Z]{1,3}[a-z]{2,}(?:[A-Z][a-z]{2,})*[A-Z]{0,3}", token):
+        return False
+    if len(token) >= 8 and sum(1 for ch in token if ch.isupper()) <= 3:
+        return False
+    return True
+
+
+def _is_token_junk(token: str) -> bool:
+    t = token.lower()
+    if len(t) == 1:
+        return False  # 单字母在 "G-Geez!"、"A dog"、"E to interact" 中可能是正文/按键提示
+    # 常见拉长感叹词：uhhhhh / Uhhhhh / ahhhhh；仅限小写或首字母大写，避免放行 TTTT / SAAAAA
+    if (token.islower() or token.istitle()) and re.fullmatch(r"[aeiouyhw][a-z]?([a-z])\1{2,}", t):
+        return False
+    if "'" in token:
+        parts = [part for part in token.split("'") if part]
+        if len(parts) > 1 and all(_is_token_junk(part) for part in parts if len(part) > 1):
+            return True
+        return False
+    if any(ch.isdigit() for ch in token):
+        letters = "".join(ch for ch in token if ch.isalpha())
+        if not letters:
+            return False
+        if letters.lower() in _SHORT_WORD_OK or _known_english_word(letters):
+            return False
+        return True
+    if len(t) <= 2:
+        if token.isupper():
+            return token not in _UPPER2_OK
+        return t not in _SHORT_WORD_OK
+    if re.fullmatch(r"([A-Za-z])\1{2,}", token):
+        return True
+    if token.isupper():
+        if t in _UI_WORDS:
+            return False
+        if len(t) <= 4:
+            return True
+        if _known_english_word(t):
+            return False
+        return True
+    if _known_english_word(t):
+        return False
+    if len(t) <= 3:
+        if token.istitle() and _vowel_ratio(t) >= 0.2 and _max_consonant_run(t) <= 2:
+            return False
+        if t in _UI_WORDS or t in _SHORT_WORD_OK:
+            return False
+        return True
+    if t in _UI_WORDS:
+        return False
+    if _vowel_ratio(t) == 0:
+        return True
+    if _max_consonant_run(t) >= 5:
+        return True
+    if _vowel_ratio(t) < 0.2:
+        return True
+    if _is_weird_mixed_case(token):
+        return True
+    return False
+
+
+def is_ocr_garbage(text: str) -> bool:
+    """判断 OCR 文本是否像花体/动态文字被误识别出的乱码片段。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    tokens = re.findall(r"[A-Za-z0-9]+(?:'[A-Za-z]+)*", raw)
+    if not tokens:
+        return False
+    flags = [_is_token_junk(token) for token in tokens]
+    if len(tokens) == 1:
+        token = tokens[0]
+        if flags[0]:
+            return True
+        if token.isupper() and len(token) <= 2 and token not in _UPPER2_OK:
+            return True
+        return False
+    letters = [ch for ch in raw if ch.isalpha()]
+    if letters and all(ch.isupper() for ch in letters):
+        # 全大写短语：只要有一个词明显不是英文词就当作标题/花体噪声
+        return any(flags)
+    return sum(flags) / len(flags) >= 0.5
 
 
 @dataclass(slots=True)
@@ -99,6 +352,7 @@ _UI_NOISE_COMPACT = {
 }
 _UI_NOISE_PATTERNS = (
     re.compile(r"^fps\s*[:：]?\s*\d", re.IGNORECASE),
+    re.compile(r"^fps$", re.IGNORECASE),
     re.compile(r"^system\s+settings\s+help\b", re.IGNORECASE),
     re.compile(r"\bskip\s*already\s*read\s*text\b", re.IGNORECASE),
     re.compile(r"^already\s*read\s*text\b", re.IGNORECASE),
@@ -168,6 +422,8 @@ def should_keep_text(
     if not text:
         return False
     if is_ui_noise(text):
+        return False
+    if source_language.startswith("en") and is_ocr_garbage(text):
         return False
     letters = _letters(text)
     if len(letters) < 2:

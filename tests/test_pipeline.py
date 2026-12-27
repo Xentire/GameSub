@@ -126,6 +126,77 @@ class PipelineStaleResultTests(unittest.TestCase):
         self.assertEqual(len(self.cleared), 1)
         self.assertEqual(self.ready, [])
 
+    def _observe(self, blocks):
+        self.worker._observe_blocks(blocks, [], frame_w=1600, frame_h=900, top=0, ocr_ms=8.0)
+
+    def test_new_scene_needs_two_consistent_reads_before_activating(self):
+        block = _FakeBlock("Hello", (100, 700, 400, 740))
+        self._observe([block])
+        self.assertEqual(self.worker._pending_reads, 1)
+        self.assertEqual(self.worker._scene_blocks, [])
+        self.assertEqual(self.ready, [])
+        self.assertEqual(self.cleared, [])
+
+        self._observe([block])
+        self.assertEqual(self.worker._pending_reads, 0)
+        self.assertEqual([b.text for b in self.worker._scene_blocks], ["Hello"])
+        self.assertEqual(len(self.cleared), 1)
+        self.assertIsNotNone(self.worker._pending_job)
+
+    def test_transient_noise_does_not_clear_current_scene(self):
+        self.worker._cache.put("fake|prefix", "Hello", "你好")
+        block = _FakeBlock("Hello", (100, 700, 400, 740))
+        self._observe([block])
+        self._observe([block])
+        self.ready.clear()
+        self.cleared.clear()
+        gen_before = self.worker._scene_gen
+
+        self._observe([_FakeBlock("GGANANAGA", (100, 100, 300, 140))])
+        self._observe([block])
+        self.assertEqual(self.cleared, [])
+        self.assertEqual(self.ready, [])
+        self.assertEqual(self.worker._scene_gen, gen_before)
+        self.assertEqual([b.text for b in self.worker._scene_blocks], ["Hello"])
+
+    def test_same_scene_after_brief_empty_frame_restores_from_cache_without_clear(self):
+        self.worker._cache.put("fake|prefix", "Hello", "你好")
+        block = _FakeBlock("Hello", (100, 700, 400, 740))
+        self._observe([block])
+        self._observe([block])
+        self.ready.clear()
+        self.cleared.clear()
+
+        self.worker._handle_empty_blocks(10.0, 0.4)
+        self.assertFalse(self.worker._scene_is_active())
+        self.assertEqual(self.cleared, [])
+
+        self._observe([block])
+        self.assertTrue(self.worker._scene_is_active())
+        self.assertEqual(self.cleared, [])
+        self.assertEqual(len(self.ready), 1)
+        self.assertEqual(self.ready[0]["items"][0]["translated"], "你好")
+
+    def test_empty_grace_clears_after_timeout(self):
+        self.worker._cache.put("fake|prefix", "Hello", "你好")
+        block = _FakeBlock("Hello", (100, 700, 400, 740))
+        self._observe([block])
+        self._observe([block])
+        self.cleared.clear()
+
+        self.worker._handle_empty_blocks(10.0, 0.4)
+        self.assertEqual(self.cleared, [])
+        self.worker._handle_empty_blocks(10.5, 0.4)
+        self.assertEqual(len(self.cleared), 1)
+        self.assertFalse(self.worker._has_scene)
+        self.assertEqual(self.worker._scene_blocks, [])
+
+    def test_blocks_match_tolerates_minor_ocr_text_jitter(self):
+        left = [_FakeBlock("The thick fog was crowded with blurry figures.", (0, 0, 1, 1))]
+        right = [_FakeBlock("The thick fog was crowded with blurry figure.", (0, 0, 1, 1))]
+        self.assertTrue(self.worker._blocks_match(left, right))
+        self.assertFalse(self.worker._blocks_match(left, [_FakeBlock("Completely new line.", (0, 0, 1, 1))]))
+
 
 class OverlayRelayoutTests(unittest.TestCase):
     @classmethod
@@ -192,6 +263,45 @@ class OverlayRelayoutTests(unittest.TestCase):
                 prefer_side=True,
             )
             self.assertEqual(calls, [])
+        finally:
+            manager.close()
+
+    def test_obstacle_jitter_keeps_overlay_position_when_still_valid(self):
+        manager = SubtitleOverlayManager()
+        target = QRect(100, 100, 1280, 720)
+        source = (0.4, 0.8, 0.6, 0.86)
+        items = [
+            {
+                "original": "Start",
+                "translated": "开始游戏",
+                "source": source,
+                "kind": "menu",
+            }
+        ]
+        try:
+            manager.set_scene(target, items, [source])
+            overlay = manager.active_items()[0][1]
+            geometry_before = overlay.geometry()
+            self.assertTrue(overlay.isVisible())
+            calls: list[int] = []
+            original = overlay._relayout
+
+            def counted() -> None:
+                calls.append(1)
+                original()
+
+            overlay._relayout = counted  # type: ignore[method-assign]
+            new_obstacles = list(overlay._obstacles) + [QRect(104, 104, 8, 8)]
+            overlay.update_scene(
+                overlay._target,
+                overlay._source_rect,
+                new_obstacles,
+                text=overlay.current_text(),
+                original=overlay._original,
+                prefer_side=True,
+            )
+            self.assertEqual(calls, [])
+            self.assertEqual(overlay.geometry(), geometry_before)
         finally:
             manager.close()
 

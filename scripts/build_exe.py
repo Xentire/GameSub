@@ -142,6 +142,10 @@ def build(*, onefile: bool = True, clean: bool = True) -> Path:
         "--exclude-module",
         "pytest",
     ]
+    data_dir = ROOT / "gamesub" / "data"
+    if data_dir.is_dir():
+        # 英文词形布隆过滤器等静态数据；运行时按 _MEIPASS/gamesub/data 查找
+        cmd.extend(["--add-data", f"{data_dir}{os.pathsep}gamesub/data"])
     if clean:
         cmd.append("--clean")
     cmd.append(str(ROOT / "run_gamesub.py"))

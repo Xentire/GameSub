@@ -12,7 +12,7 @@ from . import windows
 from .capture import create_capture
 from .config import AppConfig
 from .ocr import OcrService
-from .subtitle import extract_text_blocks, normalize_text, ocr_boxes
+from .subtitle import extract_text_blocks, normalize_text, ocr_boxes, similarity
 from .translator import TranslationCache, TranslationError, TranslationService
 
 _logger = logging.getLogger("gamesub.pipeline")
@@ -63,6 +63,18 @@ class PipelineWorker(QThread):
         self._state_lock = threading.Lock()
         self._scene_gen = 0
         self._scene_active = False
+
+        # 场景稳定确认：新文本需要连续两次（可模糊匹配）OCR 结果一致才切换，
+        # 避免花体/动态文字每次识别结果不同导致覆盖层反复清空、重绘而闪屏。
+        self._scene_signature: tuple[str, ...] = ()
+        self._scene_blocks: list = []
+        self._has_scene = False
+        self._empty_since = 0.0
+        self._pending_signature: tuple[str, ...] = ()
+        self._pending_blocks: list = []
+        self._pending_items: list = []
+        self._pending_reads = 0
+        self._scene_confirm_reads = 2
 
         # 最新翻译任务槽：只保留最后一个，快速换字幕时自动丢弃排队中的旧任务
         self._job_cond = threading.Condition()
@@ -156,6 +168,105 @@ class PipelineWorker(QThread):
             self._scene_active = False
             if emit_clear:
                 self.subtitle_cleared.emit()
+
+    def _scene_is_active(self) -> bool:
+        with self._state_lock:
+            return bool(self._scene_active)
+
+    def _reset_pending(self) -> None:
+        self._pending_signature = ()
+        self._pending_blocks = []
+        self._pending_items = []
+        self._pending_reads = 0
+
+    def _reset_scene_state(self) -> None:
+        self._reset_pending()
+        self._scene_signature = ()
+        self._scene_blocks = []
+        self._has_scene = False
+        self._empty_since = 0.0
+
+    def _blocks_match(self, left, right) -> bool:
+        """两组文本块是否可视为同一场景（容忍 OCR 少量字符抖动）。"""
+        if not left or not right:
+            return False
+        if len(left) != len(right):
+            return False
+        threshold = max(0.75, min(0.99, float(self.config.similarity or 0.86)))
+        for a, b in zip(left, right):
+            na = normalize_text(getattr(a, "text", a))
+            nb = normalize_text(getattr(b, "text", b))
+            if not na and not nb:
+                continue
+            if na == nb:
+                continue
+            if similarity(na, nb) < threshold:
+                return False
+        return True
+
+    def _observe_blocks(
+        self,
+        blocks,
+        ocr_items,
+        *,
+        frame_w: int,
+        frame_h: int,
+        top: int,
+        ocr_ms: float,
+    ) -> None:
+        """处理一次非空 OCR 结果：确认新场景，或忽略瞬时/轻微抖动。"""
+        self._empty_since = 0.0
+        signature = tuple(normalize_text(block.text) for block in blocks)
+
+        # 与当前场景一致：不重新翻译；若之前因 OCR 漏帧已失效，则用缓存恢复显示
+        if self._has_scene and (signature == self._scene_signature or self._blocks_match(self._scene_blocks, blocks)):
+            self._reset_pending()
+            if not self._scene_is_active():
+                self._scene_signature = signature
+                self._has_scene = self._activate_scene(
+                    blocks, ocr_items, frame_w=frame_w, frame_h=frame_h, top=top, ocr_ms=ocr_ms
+                )
+            return
+
+        # 新场景需要连续两次（模糊）一致的识别结果才切换，避免 OCR 噪声导致闪屏
+        if self._pending_blocks and self._blocks_match(self._pending_blocks, blocks):
+            self._pending_reads += 1
+            self._pending_blocks = list(blocks)
+            self._pending_items = list(ocr_items or [])
+            self._pending_signature = signature
+        else:
+            self._pending_blocks = list(blocks)
+            self._pending_items = list(ocr_items or [])
+            self._pending_signature = signature
+            self._pending_reads = 1
+
+        if self._pending_reads < max(1, int(self._scene_confirm_reads)):
+            return
+
+        pending_blocks = self._pending_blocks
+        pending_items = self._pending_items
+        pending_signature = self._pending_signature
+        self._reset_pending()
+        self._scene_signature = pending_signature
+        self._scene_blocks = list(pending_blocks)
+        self._has_scene = self._activate_scene(
+            pending_blocks, pending_items, frame_w=frame_w, frame_h=frame_h, top=top, ocr_ms=ocr_ms
+        )
+        self._last_error = ""
+
+    def _handle_empty_blocks(self, now: float, clear_after_s: float) -> None:
+        """OCR 没有识别到文本：宽限期后清空覆盖层，期间保留旧场景等待文本恢复。"""
+        self._reset_pending()
+        if not self._has_scene:
+            return
+        if self._empty_since <= 0.0:
+            self._empty_since = now
+            # 先让在途翻译失效，防止刚算完的旧译文又冒出来
+            self._invalidate_scene(emit_clear=False)
+            return
+        if (now - self._empty_since) >= clear_after_s:
+            self._reset_scene_state()
+            self._invalidate_scene(emit_clear=True)
 
     def _activate_scene(
         self,
@@ -285,27 +396,25 @@ class PipelineWorker(QThread):
         self.status_changed.emit("运行中 · 按 F8 开关")
         interval = cfg.interval_ms / 1000.0
         last_ocr = 0.0
-        last_signature: tuple[str, ...] = ()
-        has_scene = False
-        empty_since = 0.0
         prev_small = None
         self._was_foreground = False
         self._last_error = ""
+        self._reset_scene_state()
 
         try:
             while not self._stop_event.is_set():
                 loop_started = time.perf_counter()
                 if not windows.is_window(cfg.window_hwnd):
-                    if has_scene:
+                    if self._has_scene:
                         self._invalidate_scene(emit_clear=True)
+                    self._reset_scene_state()
                     self.error_occurred.emit("目标窗口已关闭，字幕已停止")
                     break
                 if windows.is_minimized(cfg.window_hwnd) or not windows.is_foreground(cfg.window_hwnd):
-                    if has_scene or self._was_foreground:
-                        self._invalidate_scene(emit_clear=has_scene)
-                        last_signature = ()
-                        has_scene = False
-                        empty_since = 0.0
+                    if self._has_scene or self._was_foreground:
+                        had_scene = self._has_scene
+                        self._invalidate_scene(emit_clear=had_scene)
+                        self._reset_scene_state()
                         prev_small = None
                     self._was_foreground = False
                     time.sleep(0.1)
@@ -313,12 +422,8 @@ class PipelineWorker(QThread):
                 self._was_foreground = True
 
                 # 文本消失后的宽限计时：到点立刻清空，不再让旧译文长时间停留
-                if empty_since > 0.0 and has_scene:
-                    if (time.perf_counter() - empty_since) >= cfg.clear_after_s:
-                        last_signature = ()
-                        has_scene = False
-                        empty_since = 0.0
-                        self._invalidate_scene(emit_clear=True)
+                if self._empty_since > 0.0 and self._has_scene:
+                    self._handle_empty_blocks(time.perf_counter(), cfg.clear_after_s)
 
                 frame = self._capture.grab()
                 if frame is None or getattr(frame, "size", 0) == 0:
@@ -366,27 +471,17 @@ class PipelineWorker(QThread):
                 )
 
                 if blocks:
-                    empty_since = 0.0
-                    signature = tuple(normalize_text(block.text) for block in blocks)
-                    # 文本变化才开启新场景；文本没变则沿用当前显示/在途翻译，不重复请求模型
-                    if signature != last_signature:
-                        last_signature = signature
-                        has_scene = self._activate_scene(
-                            blocks,
-                            items,
-                            frame_w=frame_w,
-                            frame_h=frame_h,
-                            top=top,
-                            ocr_ms=ocr_ms,
-                        )
-                        self._last_error = ""
+                    # 新场景需连续两次一致识别才切换；同一场景的轻微 OCR 抖动不重复翻译
+                    self._observe_blocks(
+                        blocks,
+                        items,
+                        frame_w=frame_w,
+                        frame_h=frame_h,
+                        top=top,
+                        ocr_ms=ocr_ms,
+                    )
                 else:
-                    last_signature = ()
-                    if has_scene:
-                        if empty_since == 0.0:
-                            empty_since = time.perf_counter()
-                            # 先让在途翻译失效，防止刚算完的旧译文又冒出来
-                            self._invalidate_scene(emit_clear=False)
+                    self._handle_empty_blocks(time.perf_counter(), cfg.clear_after_s)
 
                 elapsed = time.perf_counter() - loop_started
                 sleep_for = interval - elapsed
