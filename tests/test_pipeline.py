@@ -305,6 +305,51 @@ class OverlayRelayoutTests(unittest.TestCase):
         finally:
             manager.close()
 
+    def test_clear_keeps_overlay_mapped_transparent_without_show_hide(self):
+        manager = SubtitleOverlayManager()
+        target = QRect(100, 100, 1280, 720)
+        source = (0.4, 0.8, 0.6, 0.86)
+        items = [
+            {
+                "original": "Start",
+                "translated": "开始游戏",
+                "source": source,
+                "kind": "menu",
+            }
+        ]
+        try:
+            manager.prepare(2)
+            self.assertEqual(len(manager._overlays), 2)
+            self.assertTrue(all(o.isVisible() for o in manager._overlays))
+            manager.set_scene(target, items, [source])
+            overlay = manager.active_items()[0][1]
+            self.assertEqual(manager.visible_count(), 1)
+            calls = {"show": 0, "hide": 0}
+            orig_show = overlay.show
+            orig_hide = overlay.hide
+
+            def counted_show() -> None:
+                calls["show"] += 1
+                orig_show()
+
+            def counted_hide() -> None:
+                calls["hide"] += 1
+                orig_hide()
+
+            overlay.show = counted_show  # type: ignore[method-assign]
+            overlay.hide = counted_hide  # type: ignore[method-assign]
+            manager.clear()
+            # 无字幕时窗口保持映射（重绘成全透明），不再 hide()
+            self.assertTrue(overlay.isVisible())
+            self.assertEqual(overlay.current_text(), "")
+            self.assertEqual(manager.visible_count(), 0)
+            manager.set_scene(target, items, [source])
+            self.assertEqual(overlay.current_text(), "开始游戏")
+            self.assertEqual(manager.visible_count(), 1)
+            self.assertEqual(calls, {"show": 0, "hide": 0})
+        finally:
+            manager.close()
+
 
 if __name__ == "__main__":
     unittest.main()

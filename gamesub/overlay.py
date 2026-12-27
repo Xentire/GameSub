@@ -214,8 +214,31 @@ class SubtitleOverlay(QWidget):
         self._show_original = False
         self._prefer_side = False
         self._placed_once = False
+        self.setGeometry(0, 0, 1, 1)
 
     # ------------------------------------------------------------------ 公共接口
+    def _ensure_mapped(self) -> None:
+        """映射覆盖层窗口（只做一次 show）。
+
+        覆盖层窗口一旦映射就保持可见，不再随字幕出现/消失反复 show()/hide()：
+        在无边框全屏游戏上，置顶分层窗口的显示/隐藏切换会触发系统合成模式切换，
+        表现为游戏画面整屏闪白。没有字幕时只把内容重绘成全透明即可。
+        """
+        if not self._native_ready:
+            self._native_ready = True
+            make_overlay_window(int(self.winId()))
+        if not self.isVisible():
+            self.show()
+            self.raise_()
+
+    def prepare(self) -> None:
+        """启动时预先映射为全透明小窗口，真正出现字幕时只更新内容与位置。"""
+        self._text = ""
+        self._original = ""
+        self._placed_once = False
+        self._ensure_mapped()
+        self.update()
+
     def apply_style(
         self,
         *,
@@ -240,8 +263,11 @@ class SubtitleOverlay(QWidget):
             self._target = None
             self._source_rect = None
             self._obstacles = []
+            self._text = ""
+            self._original = ""
+            self._placed_once = False
             if self.isVisible():
-                self.hide()
+                self.update()
             return
         self.set_logical_target(self._to_logical_rect(rect))
 
@@ -316,12 +342,7 @@ class SubtitleOverlay(QWidget):
         self._relayout()
         if self._target is not None and self._text:
             # 先设置 WS_EX_NOACTIVATE / TOOLWINDOW / TRANSPARENT，再显示，避免首次 show() 抢走游戏窗口焦点
-            if not self._native_ready:
-                self._native_ready = True
-                make_overlay_window(int(self.winId()))
-            if not self.isVisible():
-                self.show()
-            self.raise_()
+            self._ensure_mapped()
 
     def update_scene(
         self,
@@ -355,8 +376,11 @@ class SubtitleOverlay(QWidget):
         self._text = text
         self._original = original
         if not text or new_target is None:
+            self._text = ""
+            self._original = ""
+            self._placed_once = False
             if self.isVisible():
-                self.hide()
+                self.update()
             return
         need_relayout = changed or not self._placed_once
         # 译文没变时，如果现有位置仍然合法（窗口没动、没压到新障碍），就不要因为
@@ -373,13 +397,8 @@ class SubtitleOverlay(QWidget):
         if need_relayout:
             self._relayout()
             self._placed_once = True
-        # 只在首次显示时置顶；之后保持 WindowStaysOnTopHint 即可，避免高频 raise_() 引发闪烁
-        if not self._native_ready:
-            self._native_ready = True
-            make_overlay_window(int(self.winId()))
-        if not self.isVisible():
-            self.show()
-            self.raise_()
+        # 只做一次映射；之后保持可见，不再重复 show()/raise_()，避免全屏游戏合成切换闪白
+        self._ensure_mapped()
 
     def _geometry_still_valid(self) -> bool:
         """当前浮层位置是否仍完全在目标窗口内，且没有压住原文字幕/其他文字框。"""
@@ -406,8 +425,9 @@ class SubtitleOverlay(QWidget):
         self._source_rect = None
         self._obstacles = []
         self._placed_once = False
+        # 不隐藏窗口：重绘为全透明，避免窗口显示/隐藏切换引起整屏闪白
         if self.isVisible():
-            self.hide()
+            self.update()
 
     def current_text(self) -> str:
         return self._text
@@ -426,7 +446,7 @@ class SubtitleOverlay(QWidget):
     def _relayout(self) -> None:
         if self._target is None or not self._text:
             if self.isVisible():
-                self.hide()
+                self.update()
             return
         target = self._target
         if self._auto_font:
@@ -459,9 +479,13 @@ class SubtitleOverlay(QWidget):
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
-        if not self._text:
-            return
         painter = QPainter(self)
+        if not self._text or self._target is None:
+            # 窗口保持映射时用全透明清空内容，确保没有字幕时不残留上一帧文字或白底
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 0))
+            painter.end()
+            return
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
@@ -527,6 +551,15 @@ class SubtitleOverlayManager:
         for overlay in self._overlays:
             overlay.apply_style(**self._style)
         self._relayout()
+
+    def prepare(self, count: int = 24) -> None:
+        """启动时预先创建并映射覆盖层窗口（全透明），之后只更新内容，不再显示/隐藏窗口。
+
+        覆盖层窗口数量在启动时一次备好，避免游戏过程中新建/首次显示窗口触发全屏白闪。
+        """
+        count = max(1, int(count))
+        for index in range(count):
+            self._ensure_overlay(index).prepare()
 
     def set_target_rect(self, rect: QRect | None) -> None:
         if rect is None:
@@ -600,7 +633,8 @@ class SubtitleOverlayManager:
         return list(self._active)
 
     def visible_count(self) -> int:
-        return sum(1 for _, overlay in self._active if overlay.isVisible())
+        # 覆盖层窗口始终映射，真正“可见”按是否有字幕内容判断
+        return sum(1 for _, overlay in self._active if overlay.current_text())
 
     # ------------------------------------------------------------------ 内部布局
     def _ensure_overlay(self, index: int) -> SubtitleOverlay:
@@ -668,7 +702,7 @@ class SubtitleOverlayManager:
                 original=str(item.get("original") or ""),
                 prefer_side=item.get("kind") == "menu",
             )
-            if overlay.isVisible():
+            if overlay.current_text():
                 placed.append(overlay.geometry())
             active.append((item, overlay))
         for overlay in self._overlays[len(ordered):]:

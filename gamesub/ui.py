@@ -1767,6 +1767,9 @@ class MainWindow(QMainWindow):
             bottom_margin=cfg.bottom_margin,
             max_width_ratio=cfg.max_width_ratio,
         )
+        # 启动时先把覆盖层窗口全部映射为透明小窗：播放中只更新文字与位置，
+        # 不再显示/隐藏窗口，避免无边框全屏游戏因窗口合成切换整屏闪白。
+        self.overlay.prepare()
 
         worker = PipelineWorker(
             cfg,
