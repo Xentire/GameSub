@@ -653,6 +653,8 @@ class MainWindow(QMainWindow):
         # 全局词条：用户手工维护、所有档案共用、程序只读
         self.global_cache = GlobalCache()
         self.overlay = SubtitleOverlayManager()
+        # 排查用：GAMESUB_NO_OVERLAY=1 时不显示任何覆盖层窗口（仍跑抓帧/OCR/翻译）
+        self._overlay_enabled = os.environ.get("GAMESUB_NO_OVERLAY", "").strip().lower() not in {"1", "true", "yes"}
         self.worker: PipelineWorker | None = None
         self._running = False
         self._active_config: AppConfig | None = None
@@ -1769,7 +1771,8 @@ class MainWindow(QMainWindow):
         )
         # 启动时先把覆盖层窗口全部映射为透明小窗：播放中只更新文字与位置，
         # 不再显示/隐藏窗口，避免无边框全屏游戏因窗口合成切换整屏闪白。
-        self.overlay.prepare()
+        if self._overlay_enabled:
+            self.overlay.prepare()
 
         worker = PipelineWorker(
             cfg,
@@ -1894,6 +1897,8 @@ class MainWindow(QMainWindow):
     def _tick(self) -> None:
         self._check_term_cache_external_change()
         if not self._running or self._active_config is None:
+            return
+        if not self._overlay_enabled:
             return
         cfg = self._active_config
         if not windows.is_window(cfg.window_hwnd):

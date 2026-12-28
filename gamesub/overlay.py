@@ -192,6 +192,9 @@ class SubtitleOverlay(QWidget):
     def __init__(self) -> None:
         super().__init__(None, _WINDOW_FLAGS)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        # 禁止 Qt 在 paintEvent 之前用系统调色板（浅色主题为白色）擦除背景，
+        # 否则窗口重绘/缩放瞬间可能露出白底。
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -260,13 +263,14 @@ class SubtitleOverlay(QWidget):
     def set_target_rect(self, rect: QRect | None) -> None:
         """设置目标窗口客户区（物理屏幕像素）。"""
         if rect is None:
+            had_content = bool(self._text or self._original)
             self._target = None
             self._source_rect = None
             self._obstacles = []
             self._text = ""
             self._original = ""
             self._placed_once = False
-            if self.isVisible():
+            if had_content and self.isVisible():
                 self.update()
             return
         self.set_logical_target(self._to_logical_rect(rect))
@@ -379,7 +383,7 @@ class SubtitleOverlay(QWidget):
             self._text = ""
             self._original = ""
             self._placed_once = False
-            if self.isVisible():
+            if text_changed and self.isVisible():
                 self.update()
             return
         need_relayout = changed or not self._placed_once
@@ -420,13 +424,15 @@ class SubtitleOverlay(QWidget):
         return True
 
     def clear_subtitle(self) -> None:
+        had_content = bool(self._text or self._original)
         self._text = ""
         self._original = ""
         self._source_rect = None
         self._obstacles = []
         self._placed_once = False
-        # 不隐藏窗口：重绘为全透明，避免窗口显示/隐藏切换引起整屏闪白
-        if self.isVisible():
+        # 不隐藏窗口：重绘为全透明，避免窗口显示/隐藏切换引起整屏闪白；
+        # 已经是空白的窗口不再 update()，避免 clear 时一次触发 24 个窗口重绘。
+        if had_content and self.isVisible():
             self.update()
 
     def current_text(self) -> str:
@@ -445,7 +451,9 @@ class SubtitleOverlay(QWidget):
 
     def _relayout(self) -> None:
         if self._target is None or not self._text:
-            if self.isVisible():
+            # 文本为空时 clear_subtitle() 已负责重绘；只有“文本还在但目标窗口没了”
+            # 才需要再刷新一次清掉旧画面。
+            if self.isVisible() and self._text:
                 self.update()
             return
         target = self._target
@@ -616,6 +624,10 @@ class SubtitleOverlayManager:
         self._relayout()
 
     def clear(self) -> None:
+        if not self._items and not self._active and not self._obstacles:
+            # 已经为空：不再通知所有透明覆盖层重绘
+            self._scene_key = None
+            return
         self._items = []
         self._obstacles = []
         self._active = []

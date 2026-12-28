@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from PySide6.QtCore import QRect  # noqa: E402
+from PySide6.QtCore import QRect, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from gamesub.config import AppConfig  # noqa: E402
@@ -347,6 +347,47 @@ class OverlayRelayoutTests(unittest.TestCase):
             self.assertEqual(overlay.current_text(), "开始游戏")
             self.assertEqual(manager.visible_count(), 1)
             self.assertEqual(calls, {"show": 0, "hide": 0})
+        finally:
+            manager.close()
+
+    def test_overlay_disables_system_background_erase(self):
+        manager = SubtitleOverlayManager()
+        try:
+            manager.prepare(1)
+            overlay = manager._overlays[0]
+            self.assertTrue(overlay.testAttribute(Qt.WidgetAttribute.WA_NoSystemBackground))
+        finally:
+            manager.close()
+
+    def test_repeated_clear_does_not_repaint_empty_overlays(self):
+        manager = SubtitleOverlayManager()
+        target = QRect(100, 100, 1280, 720)
+        source = (0.4, 0.8, 0.6, 0.86)
+        items = [
+            {
+                "original": "Start",
+                "translated": "开始游戏",
+                "source": source,
+                "kind": "menu",
+            }
+        ]
+        try:
+            manager.prepare(4)
+            manager.set_scene(target, items, [source])
+            overlay = manager.active_items()[0][1]
+            manager.clear()
+            updates = {"count": 0}
+            original_update = overlay.update
+
+            def counted_update(*args, **kwargs) -> None:
+                updates["count"] += 1
+                original_update(*args, **kwargs)
+
+            overlay.update = counted_update  # type: ignore[method-assign]
+            # 已经是空白的覆盖层再次 clear 时不应触发任何窗口重绘
+            manager.clear()
+            overlay.clear_subtitle()
+            self.assertEqual(updates["count"], 0)
         finally:
             manager.close()
 

@@ -381,7 +381,13 @@ class PipelineWorker(QThread):
             return
 
         try:
-            self._capture = create_capture(cfg.window_hwnd, cfg.window_title)
+            # 每 interval_ms 才抓一次帧做 OCR；WGC 按刷新率逐帧回调并复制整屏会持续占用约 1 个 CPU 核
+            min_update_interval = max(16, int(cfg.interval_ms // 2))
+            self._capture = create_capture(
+                cfg.window_hwnd,
+                cfg.window_title,
+                min_update_interval_ms=min_update_interval,
+            )
             self._capture.start()
         except Exception as exc:  # noqa: BLE001
             _logger.exception("窗口捕获初始化失败")

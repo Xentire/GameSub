@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import threading
 import time
 from ctypes import wintypes
@@ -111,11 +112,12 @@ class PrintWindowCapture:
 class WGCCapture:
     """Windows Graphics Capture 抓帧，游戏窗口首选（需 windows-capture 库）。"""
 
-    def __init__(self, hwnd: int, title: str = "") -> None:
+    def __init__(self, hwnd: int, title: str = "", min_update_interval_ms: int | None = None) -> None:
         from windows_capture import WindowsCapture  # 延迟导入，便于兜底
 
         self.hwnd = int(hwnd)
         self.title = title
+        self._min_update_interval_ms = min_update_interval_ms
         self._lock = threading.Lock()
         self._latest: np.ndarray | None = None
         self._latest_ts = 0.0
@@ -127,10 +129,18 @@ class WGCCapture:
     def _build_capture(self, WindowsCapture):
         errors: list[str] = []
         # windows-capture 2.x 用 window_hwnd 精确匹配；保留 window_name 兜底旧版本
-        for kwargs in (
+        base_kwargs = (
             {"window_hwnd": self.hwnd, "cursor_capture": False, "draw_border": False},
             {"window_name": self.title, "cursor_capture": False, "draw_border": False},
-        ):
+        )
+        candidates = []
+        interval = self._min_update_interval_ms
+        if interval and int(interval) > 0:
+            # 字幕 OCR 每 interval_ms 才取一帧，不需要按显示器刷新率逐帧回调复制整屏
+            for kwargs in base_kwargs:
+                candidates.append(dict(kwargs, minimum_update_interval=int(interval)))
+        candidates.extend(base_kwargs)
+        for kwargs in candidates:
             try:
                 return WindowsCapture(**kwargs)
             except Exception as exc:  # noqa: BLE001
@@ -162,7 +172,8 @@ class WGCCapture:
         starter = getattr(capture, "start_free_threaded", None)
         if callable(starter):
             self._thread = None
-            starter()
+            # 保存控制句柄，close() 才能让 WGC 会话真正停止
+            self._control = starter()
         else:
             self._thread = threading.Thread(target=capture.start, name="gamesub-wgc", daemon=True)
             self._thread.start()
@@ -197,11 +208,24 @@ class WGCCapture:
             self._thread = None
 
 
-def create_capture(hwnd: int, title: str = "", prefer_wgc: bool = True):
-    """优先使用 WGC 抓帧，失败时回退 PrintWindow。"""
+def create_capture(
+    hwnd: int,
+    title: str = "",
+    prefer_wgc: bool = True,
+    min_update_interval_ms: int | None = None,
+):
+    """优先使用 WGC 抓帧，失败时回退 PrintWindow。
+
+    设置环境变量 ``GAMESUB_CAPTURE=printwindow`` 可强制改用 GDI PrintWindow（排查抓帧相关闪烁时用）。
+    """
+    mode = (os.environ.get("GAMESUB_CAPTURE") or "").strip().lower()
+    if mode in {"printwindow", "gdi"}:
+        prefer_wgc = False
+    elif mode in {"wgc", "windows_capture"}:
+        prefer_wgc = True
     if prefer_wgc:
         try:
-            capture = WGCCapture(hwnd, title)
+            capture = WGCCapture(hwnd, title, min_update_interval_ms=min_update_interval_ms)
             return capture
         except Exception as exc:  # noqa: BLE001
             _logger.warning("WGC 不可用，回退 PrintWindow：%s", exc)
